@@ -1,0 +1,43 @@
+{
+  "manifestVersion": 2,
+  "id": "ai-usage-monitor",
+  "name": "AI Usage Monitor",
+  "version": "0.1.0",
+  "description": "Claude・ChatGPT (Codex)・Gemini (Antigravity) の使用量上限をサイドバーとステータスバーに表示します。",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "ai-usage-monitor",
+        "title": "AI 使用量",
+        "icon": "gauge",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      { "id": "aiUsage.refresh", "title": "AI 使用量: 今すぐ再取得" }
+    ],
+    "statusBarItems": [
+      { "id": "summary", "text": "AI 使用量", "icon": "gauge", "tooltip": "AI 使用量 (クリックで再取得)", "command": "aiUsage.refresh" }
+    ],
+    "settings": [
+      { "key": "refreshMinutes", "title": "更新間隔 (分)", "type": "integer", "default": 5, "minimum": 1, "maximum": 120 },
+      { "key": "enableClaude", "title": "Claude を表示", "type": "boolean", "default": true },
+      { "key": "enableCodex", "title": "ChatGPT (Codex) を表示", "type": "boolean", "default": true },
+      { "key": "enableGemini", "title": "Gemini (Antigravity) を表示", "type": "boolean", "default": true },
+      { "key": "claudePath", "title": "claude の実行ファイル", "description": "空欄なら自動で探します", "type": "string", "default": "", "placeholder": "claude" },
+      { "key": "codexPath", "title": "codex の実行ファイル", "description": "空欄なら Orca 同梱の Codex を自動で探します", "type": "string", "default": "", "placeholder": "codex" },
+      { "key": "agyPath", "title": "agy の実行ファイル", "description": "空欄なら自動で探します", "type": "string", "default": "", "placeholder": "agy" }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "settings:own" }
+  ]
+}
