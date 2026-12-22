@@ -1,8 +1,8 @@
 {
   "name": "ai-usage-monitor",
   "private": true,
-  "version": "0.1.0",
-  "description": "Orca plugin: Claude / ChatGPT / Gemini usage limits",
+  "version": "0.2.0",
+  "description": "Orca plugin: usage limits of Claude, ChatGPT, Gemini, Copilot, Grok and Amp",
   "scripts": {
     "typecheck": "tsc -p .",
     "test": "orca plugin test ."

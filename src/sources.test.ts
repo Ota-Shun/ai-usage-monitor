@@ -1,7 +1,22 @@
 import { assert, test } from 'orca/testing'
-import { parseAgyUsage, parseClaudeReset, parseClaudeUsage, parseCodexRateLimits } from './sources'
+import { UsageError } from './cli'
+import { tr } from './i18n'
+import type { Reading } from './protocol'
+import {
+  parseAgyUsage,
+  parseAmpUsage,
+  parseClaudeReset,
+  parseClaudeUsage,
+  parseCodexRateLimits,
+  parseCopilotQuota,
+  parseCopilotUser,
+  parseGrokUsage
+} from './sources'
 
 const NOW = Date.UTC(2026, 11, 11, 8, 0) // 2026-12-11 17:00 JST
+
+const labels = (r: Reading) => r.windows.map((w) => [tr('ja', w.label), w.usedPercent])
+const stateOf = (state: string) => (e: unknown) => e instanceof UsageError && e.state === state
 
 test('parses Claude Code /usage text', () => {
   const p = parseClaudeUsage(
@@ -16,9 +31,9 @@ test('parses Claude Code /usage text', () => {
     },
     NOW
   )
-  assert.equal(p.plan, 'サブスクリプション')
+  assert.equal(tr('ja', p.plan ?? ''), 'サブスクリプション')
   assert.deepEqual(
-    p.windows.map((w) => [w.label, w.usedPercent]),
+    labels(p),
     [
       ['セッション (5時間枠)', 28],
       ['週間 (全モデル)', 34],
@@ -27,6 +42,35 @@ test('parses Claude Code /usage text', () => {
   )
   assert.equal(p.windows[0].resetsAt, Date.UTC(2026, 11, 11, 9, 49))
   assert.equal(p.windows[1].resetsAt, Date.UTC(2026, 11, 14, 19, 59))
+})
+
+test('parses the /usage text of newer Claude Code, with the time left in each window', () => {
+  const now = Date.UTC(2026, 11, 22, 4, 30)
+  const p = parseClaudeUsage(
+    {
+      local_command: 'usage',
+      is_error: false,
+      result:
+        'You are currently using your subscription to power your Claude Code usage\n\n' +
+        'Current session: 20% used · 4h 46m of 5h · resets Dec 22, 6:20pm (Asia/Tokyo)\n' +
+        'Current week (all models): 4% used · day 1 of 7 · resets Dec 29, 5am (Asia/Tokyo)\n' +
+        'Current week (Fable): 5% used · resets Dec 29, 5am (Asia/Tokyo)'
+    },
+    now
+  )
+  assert.deepEqual(labels(p), [
+    ['セッション (5時間枠)', 20],
+    ['週間 (全モデル)', 4],
+    ['週間 (Fable)', 5]
+  ])
+  assert.equal(p.windows[0].resetsAt, Date.UTC(2026, 11, 22, 9, 20))
+  assert.equal(p.windows[1].resetsAt, Date.UTC(2026, 11, 28, 20, 0))
+})
+
+test('tells a signed-out Claude Code from an unreadable one', () => {
+  const answer = (result: string) => ({ local_command: 'usage', is_error: false, result })
+  assert.throws(() => parseClaudeUsage(answer('Estimated cost: $0.0000 (0 input, 0 output)')), stateOf('signedOut'))
+  assert.throws(() => parseClaudeUsage(answer('You are currently using your subscription\n\nTry again')), stateOf('error'))
 })
 
 test('refuses a Claude result that was not the local /usage command', () => {
@@ -54,13 +98,13 @@ test('parses Codex rate limits', () => {
   })
   assert.equal(p.plan, 'Plus')
   assert.deepEqual(
-    p.windows.map((w) => [w.label, w.usedPercent, w.resetsAt]),
+    p.windows.map((w) => [tr('ja', w.label), w.usedPercent, w.resetsAt]),
     [
       ['5時間枠', 25, 1796985640000],
       ['週間枠', 9, 1797505495000]
     ]
   )
-  assert.deepEqual(p.notes, ['リセット権が 2 回分あります'])
+  assert.deepEqual(p.notes.map((n) => tr('ja', n)), ['リセット権が 2 回分あります'])
 })
 
 test('parses agy usage --json', () => {
@@ -82,7 +126,7 @@ test('parses agy usage --json', () => {
     }
   })
   assert.deepEqual(
-    p.windows.map((w) => [w.group, w.label, w.usedPercent, w.resetsAt]),
+    p.windows.map((w) => [w.group, tr('ja', w.label), w.usedPercent, w.resetsAt]),
     [
       ['Gemini Models', '週間枠', 0.9, Date.parse('2026-12-18T07:01:31Z')],
       ['Gemini Models', '5時間枠', 3.6, Date.parse('2026-12-11T12:01:31Z')],
@@ -92,5 +136,79 @@ test('parses agy usage --json', () => {
 })
 
 test('reports an unreadable agy answer', () => {
-  assert.throws(() => parseAgyUsage({ status: 'ERROR', response: 'You are not logged into Antigravity.' }))
+  assert.throws(() => parseAgyUsage({ status: 'ERROR', response: 'Something else' }), stateOf('error'))
+  assert.throws(
+    () => parseAgyUsage({ status: 'ERROR', response: 'You are not logged into Antigravity.' }),
+    stateOf('signedOut')
+  )
+})
+
+test('parses the Copilot quota from gh and from the Copilot CLI', () => {
+  const reset = '2027-01-01T00:00:00.000Z'
+  const gh = parseCopilotUser({
+    copilot_plan: 'individual',
+    access_type_sku: 'free_limited_copilot',
+    quota_reset_date_utc: reset,
+    quota_snapshots: {
+      chat: { percent_remaining: 99.9, unlimited: false, has_quota: true },
+      completions: { percent_remaining: 75, unlimited: false, has_quota: true },
+      premium_interactions: { percent_remaining: 0, unlimited: false, has_quota: false }
+    }
+  })
+  assert.equal(gh.plan, 'Free')
+  assert.deepEqual(labels(gh), [
+    ['チャット', 0.1],
+    ['コード補完', 25]
+  ])
+  assert.equal(gh.windows[0].resetsAt, Date.parse(reset))
+  const cli = parseCopilotQuota({
+    quotaSnapshots: {
+      premium_interactions: { remainingPercentage: 40, isUnlimitedEntitlement: false, hasQuota: true, resetDate: reset },
+      chat: { remainingPercentage: 100, isUnlimitedEntitlement: true, hasQuota: true }
+    }
+  })
+  assert.deepEqual(labels(cli), [['プレミアムリクエスト', 60]])
+  assert.throws(() => parseCopilotQuota({ quotaSnapshots: {} }), stateOf('unavailable'))
+})
+
+test('parses grok usage --json', () => {
+  const p = parseGrokUsage({
+    status: 'ok',
+    plan: 'Super',
+    period: 'weekly',
+    usedPercent: 68.31,
+    resetsAt: '2026-12-08T01:56:22Z',
+    partialFailure: null
+  })
+  assert.equal(p.plan, 'Super')
+  assert.deepEqual(labels(p), [['週間枠', 68.3]])
+  assert.equal(p.windows[0].resetsAt, Date.parse('2026-12-08T01:56:22Z'))
+  assert.throws(() => parseGrokUsage({ status: 'modelEndpoint' }), stateOf('unavailable'))
+  assert.throws(() => parseGrokUsage({ status: 'ok', partialFailure: 'billing' }), stateOf('error'))
+})
+
+test('parses amp usage without keeping the account name', () => {
+  const free = parseAmpUsage(
+    'Signed in as user@example.com (team)\n' +
+      '\u001b[1m**Amp Free:**\u001b[0m $4/$10 remaining (replenishes +$0.42/hour) - https://ampcode.com\n' +
+      'Individual credits: $25.64 remaining (set up automatic top-up)\n' +
+      'Workspace meow: $10.22 remaining'
+  )
+  assert.deepEqual(labels(free), [['Amp Free', 60]])
+  assert.deepEqual(free.notes.map((n) => tr('en', n)), ['Individual credits: $25.64 left', 'Workspace meow: $10.22 left'])
+  assert.ok(!JSON.stringify(free).includes('user@example.com'))
+  assert.deepEqual(labels(parseAmpUsage('Amp Free: 61% remaining today (resets daily)')), [['Amp Free', 39]])
+
+  const tier = parseAmpUsage(
+    'Amp Megawatt Tier: agent usage $18 of $20 remaining (90%), orb usage 1,200h of 1,500h a1.small orb hours remaining (80%) - ' +
+      'period 2026-12-01 to 2027-01-01, resets upon renewal in 21 days',
+    NOW
+  )
+  assert.equal(tier.plan, 'Megawatt')
+  assert.deepEqual(labels(tier), [
+    ['エージェント', 10],
+    ['Orb', 20]
+  ])
+  assert.equal(tier.windows[0].resetsAt, Date.UTC(2027, 0, 1))
+  assert.throws(() => parseAmpUsage("Error: Invalid or missing API key. Run 'amp login' to authenticate."), stateOf('signedOut'))
 })

@@ -1,36 +1,63 @@
 // `orca plugin check` renders the panel once per scenario. Seed the stored snapshot so the
 // worker answers without running the CLIs on the check machine.
 import { defineCheck } from 'orca/testing'
+import { msg } from './i18n'
+import { PROVIDER_IDS, PROVIDERS, type ProviderUsage, type ServiceInfo, type UsageSnapshot } from './protocol'
 
 const now = Date.now()
+const HOUR = 3600_000
+
+const card = (id: ProviderUsage['id'], rest: Partial<ProviderUsage>): ProviderUsage => ({
+  id,
+  name: PROVIDERS[id].name,
+  source: PROVIDERS[id].source,
+  status: 'ok',
+  fetchedAt: now,
+  windows: [],
+  notes: [],
+  ...rest
+})
+
+const providers: ProviderUsage[] = [
+  card('claude', {
+    plan: msg('plan.subscription'),
+    windows: [
+      { id: 's', label: msg('window.session'), usedPercent: 28, resetsAt: now + 2 * HOUR },
+      { id: 'w', label: msg('window.weeklyAll'), usedPercent: 34, resetsAt: now + 80 * HOUR },
+      { id: 'f', label: msg('window.weeklyModel', { model: 'Fable' }), usedPercent: 91, resetsAt: now + 80 * HOUR }
+    ]
+  }),
+  card('codex', {
+    plan: 'Plus',
+    notes: [msg('note.resetCredits', { n: 2 })],
+    windows: [
+      { id: 'p', label: msg('window.hours', { n: 5 }), usedPercent: 25, resetsAt: now + 2 * HOUR },
+      { id: 'q', label: msg('window.weekly'), usedPercent: 72, resetsAt: now + 130 * HOUR }
+    ]
+  }),
+  card('copilot', {
+    plan: 'Free',
+    windows: [
+      { id: 'chat', label: msg('window.chat'), usedPercent: 0.1, resetsAt: now + 220 * HOUR },
+      { id: 'completions', label: msg('window.completions'), usedPercent: 12, resetsAt: now + 220 * HOUR }
+    ]
+  }),
+  card('grok', { status: 'error', error: msg('error.timeout', { cmd: 'grok', n: 60 }) })
+]
+
+const services: ServiceInfo[] = PROVIDER_IDS.map((id) => ({
+  id,
+  shown: true,
+  state: id === 'gemini' ? 'signedOut' : id === 'amp' ? 'missing' : id === 'grok' ? 'error' : 'ok'
+}))
+
+const snapshot: UsageSnapshot = { updatedAt: now, refreshing: false, language: 'auto', providers, services }
+
 export default defineCheck({
-  loaded: {
-    storage: {
-      snapshot: {
-        updatedAt: now,
-        refreshing: false,
-        providers: [
-          {
-            id: 'claude', name: 'Claude', source: 'Claude Code', plan: 'サブスクリプション', status: 'ok', fetchedAt: now, notes: [],
-            windows: [
-              { id: 's', label: 'セッション (5時間枠)', usedPercent: 28, resetsAt: now + 6_000_000 },
-              { id: 'w', label: '週間 (全モデル)', usedPercent: 34, resetsAt: now + 300_000_000 },
-              { id: 'f', label: '週間 (Fable)', usedPercent: 91, resetsAt: now + 300_000_000 }
-            ]
-          },
-          {
-            id: 'codex', name: 'ChatGPT', source: 'Codex', plan: 'Plus', status: 'ok', fetchedAt: now, notes: ['リセット権が 2 回分あります'],
-            windows: [
-              { id: 'p', label: '5時間枠', usedPercent: 25, resetsAt: now + 7_000_000 },
-              { id: 'q', label: '週間枠', usedPercent: 72, resetsAt: now + 500_000_000 }
-            ]
-          },
-          {
-            id: 'gemini', name: 'Gemini', source: 'Antigravity', status: 'error', error: 'You are not logged into Antigravity.', fetchedAt: now, notes: [],
-            windows: []
-          }
-        ]
-      }
-    }
+  japanese: { storage: { snapshot }, settings: { language: 'ja' } },
+  english: { storage: { snapshot }, settings: { language: 'en' } },
+  nothingSignedIn: {
+    storage: { snapshot: { ...snapshot, providers: [], services: services.map((s) => ({ ...s, state: 'signedOut' })) } },
+    settings: { language: 'en', enableAmp: false }
   }
 })

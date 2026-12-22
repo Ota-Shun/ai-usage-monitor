@@ -4,6 +4,11 @@ import {
   Badge,
   Callout,
   Card,
+  Code,
+  Collapsible,
+  derived,
+  EmptyState,
+  env,
   Heading,
   IconButton,
   plugin,
@@ -15,13 +20,19 @@ import {
   Skeleton,
   Spinner,
   Stack,
+  Switch,
   Text,
   type PanelContext
 } from 'orca'
-import type { ProviderUsage, UsageSnapshot, UsageWindow } from './protocol'
+import { msg, pickLang, tr, type MessageKey, type Msg } from './i18n'
+import { PROVIDERS, type ProviderId, type ProviderUsage, type ServiceInfo, type UsageSnapshot, type UsageWindow } from './protocol'
 
 const snapshot = atom<UsageSnapshot | null>(null)
 const failure = atom<string | null>(null)
+const lang = derived(() => pickLang(read(snapshot)?.language, env.locale))
+
+const t = (key: MessageKey, values?: Record<string, string | number>) => tr(read(lang), msg(key, values))
+const say = (m: Msg) => tr(read(lang), m)
 
 function badgeTone(percent: number): 'success' | 'warning' | 'danger' {
   if (percent >= 90) return 'danger'
@@ -29,56 +40,57 @@ function badgeTone(percent: number): 'success' | 'warning' | 'danger' {
   return 'success'
 }
 
-async function refresh(): Promise<void> {
+/** Shows what the worker answers, or why it did not. */
+async function show(answer: Promise<UsageSnapshot>): Promise<void> {
   try {
+    set(snapshot, await answer)
     set(failure, null)
-    set(snapshot, await plugin.request('usage.refresh', undefined, { timeoutMs: 120_000 }))
   } catch (e) {
     set(failure, e instanceof Error ? e.message : String(e))
   }
 }
 
+const refresh = () => show(plugin.request('usage.refresh', undefined, { timeoutMs: 120_000 }))
+const showService = (id: ProviderId, shown: boolean) => show(plugin.request('usage.show', { id, shown }))
+
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('usage.changed', (s) => set(snapshot, s)))
-  plugin
-    .request('usage.get', undefined, { timeoutMs: 120_000 })
-    .then((s) => set(snapshot, s))
-    .catch((e) => set(failure, e instanceof Error ? e.message : String(e)))
+  void show(plugin.request('usage.get', { locale: env.locale }, { timeoutMs: 120_000 }))
 }
 
 function WindowRow({ w }: { w: UsageWindow }) {
   const used = Math.round(w.usedPercent * 10) / 10
+  const label = say(w.label)
   return (
     <Stack gap="xs">
       <Row justify="between">
-        <Text size="sm">{w.label}</Text>
+        <Text size="sm">{label}</Text>
         <Badge tone={badgeTone(used)}>{`${used}%`}</Badge>
       </Row>
-      <Progress label={`${w.label} ${used}%`} labelHidden value={Math.min(100, Math.max(0, used))} />
+      <Progress label={`${label} ${used}%`} labelHidden value={Math.min(100, Math.max(0, used))} />
       {w.resetsAt !== null ? (
         <Text muted size="xs">
-          リセットまで <RelativeTime at={w.resetsAt} format="duration" />
+          {t('resetsIn')} <RelativeTime at={w.resetsAt} format="duration" />
         </Text>
       ) : w.resetText ? (
-        <Text muted size="xs">{`リセット ${w.resetText}`}</Text>
+        <Text muted size="xs">{t('resetsAt', { when: w.resetText })}</Text>
       ) : null}
     </Stack>
   )
 }
 
 function ProviderCard({ p }: { p: ProviderUsage }) {
-  const groups: string[] = []
-  for (const w of p.windows) if (!groups.includes(w.group ?? '')) groups.push(w.group ?? '')
+  const groups = [...new Set(p.windows.map((w) => w.group ?? ''))]
   return (
-    <Card title={p.name} description={[p.source, p.plan].filter(Boolean).join(' · ')}>
+    <Card title={p.name} description={[p.source, p.plan ? say(p.plan) : ''].filter(Boolean).join(' · ')}>
       <Stack gap="sm">
         {p.status === 'error' ? (
-          <Callout tone="danger" title="取得できませんでした">
-            <Text size="xs">{p.error ?? '不明なエラー'}</Text>
+          <Callout tone="danger" title={t('fetchFailed')}>
+            {p.error ? <Text size="xs">{say(p.error)}</Text> : null}
           </Callout>
         ) : null}
         {groups.map((g) => (
-          <Stack gap="sm">
+          <Stack key={g} gap="sm">
             {g ? (
               <Text size="xs" weight="semibold" muted>
                 {g}
@@ -87,52 +99,96 @@ function ProviderCard({ p }: { p: ProviderUsage }) {
             {p.windows
               .filter((w) => (w.group ?? '') === g)
               .map((w) => (
-                <WindowRow w={w} />
+                <WindowRow key={w.id} w={w} />
               ))}
           </Stack>
         ))}
-        {p.notes.map((n) => (
-          <Text muted size="xs">
-            {n}
+        {p.notes.map((n, i) => (
+          <Text key={i} muted size="xs">
+            {say(n)}
           </Text>
         ))}
         <Text muted size="xs">
-          取得 <RelativeTime at={p.fetchedAt} format="short" />
+          {t('fetched')} <RelativeTime at={p.fetchedAt} format="short" />
         </Text>
       </Stack>
     </Card>
   )
 }
 
+function ServiceRow({ s }: { s: ServiceInfo }) {
+  const { name, source, signIn } = PROVIDERS[s.id]
+  return (
+    <Stack gap="xs">
+      <Row justify="between">
+        <Switch label={`${name} (${source})`} checked={s.shown} onChange={(on) => showService(s.id, on)} />
+        <Text muted size="xs">
+          {t(s.shown ? `state.${s.state}` : 'state.hidden')}
+        </Text>
+      </Row>
+      {s.shown && s.state === 'signedOut' ? (
+        <Text muted size="xs">
+          {t('services.signIn')} <Code>{signIn}</Code>
+        </Text>
+      ) : s.shown && s.state === 'unavailable' && s.detail ? (
+        <Text muted size="xs">{say(s.detail)}</Text>
+      ) : null}
+    </Stack>
+  )
+}
+
+function Services({ s }: { s: UsageSnapshot }) {
+  return (
+    <Collapsible title={t('services.title')} defaultOpen={false}>
+      <Stack gap="sm">
+        <Text muted size="xs">
+          {t('services.text')}
+        </Text>
+        {s.services.map((v) => (
+          <ServiceRow key={v.id} s={v} />
+        ))}
+      </Stack>
+    </Collapsible>
+  )
+}
+
 export default function Panel() {
   const s = read(snapshot)
   const error = read(failure)
+  const waiting = !s || (s.providers.length === 0 && s.refreshing)
   return (
     <Stack gap="md">
       <Row justify="between">
-        <Heading>AI 使用量</Heading>
+        <Heading>{t('title')}</Heading>
         {s?.refreshing ? (
-          <Spinner label="取得中" labelHidden />
+          <Spinner label={t('loading')} labelHidden />
         ) : (
-          <IconButton icon="refresh" label="再取得" tooltip="今すぐ再取得" onPress={refresh} />
+          <IconButton icon="refresh" label={t('refresh')} tooltip={t('refreshNow')} onPress={refresh} />
         )}
       </Row>
       {error ? (
-        <Callout tone="danger" title="ワーカーに接続できませんでした">
+        <Callout tone="danger" title={t('workerFailed')}>
           <Text size="xs">{error}</Text>
         </Callout>
       ) : null}
-      {!s || s.providers.length === 0 ? (
-        <Skeleton shape="block" lines={6} label="使用量を取得中" />
+      {waiting ? (
+        error ? null : (
+          <Skeleton shape="block" lines={6} label={t('loading')} />
+        )
+      ) : s.providers.length === 0 ? (
+        <EmptyState icon="gauge" title={t('emptyTitle')} description={t('emptyText')} />
       ) : (
-        s.providers.map((p) => <ProviderCard p={p} />)
+        s.providers.map((p) => <ProviderCard key={p.id} p={p} />)
       )}
+      {s ? <Services s={s} /> : null}
       {s?.updatedAt ? (
         <Text muted size="xs">
-          最終更新 <RelativeTime at={s.updatedAt} />
-          。各 CLI (claude / codex / agy) に自分のログインで問い合わせています。
+          {t('lastUpdated')} <RelativeTime at={s.updatedAt} />
         </Text>
       ) : null}
+      <Text muted size="xs">
+        {t('ownSignIn')}
+      </Text>
     </Stack>
   )
 }

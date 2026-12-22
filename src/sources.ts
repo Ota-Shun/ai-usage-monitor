@@ -1,19 +1,37 @@
 /// <reference types="node" />
-// How each provider's usage is read. Every source asks the provider's own CLI, which uses its
-// own sign-in: this plugin never reads or sends any token itself.
+// How each service's usage is read. Every source asks the service's own CLI, which uses its own
+// sign-in: this plugin never reads or sends any token itself.
 //
 //   Claude  : `claude -p /usage --output-format json`  (a local command: no model turn, $0)
 //   ChatGPT : `codex app-server` JSON-RPC `account/rateLimits/read`
 //   Gemini  : `agy usage --json`                        (Antigravity CLI)
-import { spawn } from 'node:child_process'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
-import type { ProviderUsage, UsageWindow } from './protocol'
-
-export type BinaryPaths = { claude?: string; codex?: string; agy?: string }
+//   Copilot : `gh api copilot_internal/user`, or the Copilot CLI's server, `account.getQuota`
+//   Grok    : `grok usage --json`
+//   Amp     : `amp usage`
+import { findCli, nameOf, run, start, startError, stop, UsageError, type Cli, type RunResult } from './cli'
+import { msg, type Msg } from './i18n'
+import { PROVIDERS, type ProviderId, type Reading, type UsageWindow } from './protocol'
 
 const TIMEOUT_MS = 60_000
+
+const signedOut = (id: ProviderId) =>
+  new UsageError('signedOut', msg('error.signedOut', { signIn: PROVIDERS[id].signIn }))
+const noLimits = () => new UsageError('unavailable', msg('error.noLimits'))
+const unreadable = (cmd: string, text: string) =>
+  new UsageError('error', msg('error.unreadable', { cmd, text: text.replace(/\s+/g, ' ').trim().slice(0, 200) || '-' }))
+
+/** What CLIs say when nobody is signed in. */
+const SIGNED_OUT = /not (?:logged|signed) in|log ?in to|sign in|auth login|authentication required|unauthori[sz]ed|invalid or missing api key|HTTP 401/i
+
+/** Rounds to one decimal and keeps the value a percentage. */
+const percent = (n: number) => Math.min(100, Math.max(0, Math.round(n * 10) / 10))
+
+const timeOf = (iso: unknown): number | null => {
+  const at = typeof iso === 'string' ? Date.parse(iso) : NaN
+  return Number.isFinite(at) ? at : null
+}
+
+const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 
 // ---------------------------------------------------------------- parsers (pure, unit-tested)
 
@@ -74,44 +92,48 @@ export function parseClaudeReset(text: string, now: number = Date.now()): number
   return at
 }
 
-function claudeLabel(raw: string): string {
-  if (/^current session$/i.test(raw)) return 'セッション (5時間枠)'
+function claudeLabel(raw: string): Msg {
+  if (/^current session$/i.test(raw)) return msg('window.session')
   const week = /^current week\s*\((.+)\)$/i.exec(raw)
-  if (week) return /^all models$/i.test(week[1]) ? '週間 (全モデル)' : `週間 (${week[1]})`
-  if (/^current week$/i.test(raw)) return '週間'
+  if (week) return /^all models$/i.test(week[1]) ? msg('window.weeklyAll') : msg('window.weeklyModel', { model: week[1] })
+  if (/^current week$/i.test(raw)) return msg('window.weekly')
   return raw
 }
 
 /** Reads `claude -p /usage --output-format json`. */
-export function parseClaudeUsage(json: unknown, now: number = Date.now()): Omit<ProviderUsage, 'fetchedAt'> {
-  const base = { id: 'claude' as const, name: 'Claude', source: 'Claude Code' }
+export function parseClaudeUsage(json: unknown, now: number = Date.now()): Reading {
   const r = json as { result?: unknown; local_command?: unknown; is_error?: unknown }
-  if (!r || typeof r.result !== 'string') throw new Error('Claude Code の出力を読めませんでした')
-  if (r.local_command !== 'usage' || r.is_error === true) {
-    throw new Error(`Claude Code が /usage を処理しませんでした: ${String(r.result).slice(0, 200)}`)
-  }
+  if (!r || typeof r.result !== 'string') throw unreadable('claude', JSON.stringify(json) ?? '')
+  if (SIGNED_OUT.test(r.result) && r.is_error === true) throw signedOut('claude')
+  if (r.local_command !== 'usage' || r.is_error === true) throw unreadable('claude', r.result)
   const windows: UsageWindow[] = []
-  const notes: string[] = []
-  let plan: string | undefined
+  const notes: Msg[] = []
+  let plan: Msg | undefined
   for (const line of r.result.split(/\r?\n/)) {
-    const m = /^\s*(Current[^:]*):\s*(\d+(?:\.\d+)?)%\s*used(?:\s*[·•-]\s*resets\s+(.+))?\s*$/i.exec(line)
+    // "Current session: 20% used · 4h 46m of 5h · resets Dec 22, 6:20pm (Asia/Tokyo)": what stands
+    // between the use and the reset has changed between Claude Code versions.
+    const m = /^\s*(Current[^:]*):\s*(\d+(?:\.\d+)?)%\s*used\b(.*)$/i.exec(line)
     if (m) {
-      const resetText = m[3]?.trim()
+      const resetText = /\bresets\s+(.+?)\s*$/i.exec(m[3])?.[1]
       windows.push({
         id: m[1].toLowerCase().replace(/[^a-z0-9]+/g, '-'),
         label: claudeLabel(m[1].trim()),
-        usedPercent: Number(m[2]),
+        usedPercent: percent(Number(m[2])),
         resetsAt: resetText ? parseClaudeReset(resetText, now) : null,
         ...(resetText ? { resetText } : {})
       })
       continue
     }
-    if (/subscription/i.test(line)) plan = 'サブスクリプション'
-    else if (/api (key|usage)|pay.as.you.go/i.test(line)) notes.push(line.trim())
     if (/^\s*What's contributing/i.test(line)) break
+    if (/subscription/i.test(line)) plan = msg('plan.subscription')
+    else if (/api (key|usage)|pay.as.you.go/i.test(line)) notes.push(line.trim())
   }
-  if (windows.length === 0) throw new Error(`使用量の行が見つかりませんでした: ${r.result.slice(0, 200)}`)
-  return { ...base, status: 'ok', plan, windows, notes }
+  if (windows.length === 0) {
+    // Without a subscription sign-in, /usage prints only the cost of this very session.
+    if (!plan) throw signedOut('claude')
+    throw unreadable('claude', r.result)
+  }
+  return { plan, windows, notes }
 }
 
 type CodexWindow = { usedPercent?: number; windowDurationMins?: number | null; resetsAt?: number | null } | null
@@ -122,19 +144,18 @@ type CodexLimit = {
   secondary?: CodexWindow
   planType?: string | null
   rateLimitReachedType?: string | null
-  credits?: { hasCredits?: boolean; unlimited?: boolean; balance?: string } | null
 }
 
-function durationLabel(mins: number | null | undefined, fallback: string): string {
-  if (!mins) return fallback
-  if (mins === 10080) return '週間'
-  if (mins % 1440 === 0) return `${mins / 1440}日`
-  if (mins % 60 === 0) return `${mins / 60}時間`
-  return `${mins}分`
+function durationLabel(mins: number | null | undefined, slot: 'primary' | 'secondary'): Msg {
+  if (!mins) return msg(slot === 'primary' ? 'window.short' : 'window.long')
+  if (mins === 10080) return msg('window.weekly')
+  if (mins % 1440 === 0) return msg('window.days', { n: mins / 1440 })
+  if (mins % 60 === 0) return msg('window.hours', { n: mins / 60 })
+  return msg('window.minutes', { n: mins })
 }
 
 /** Reads the `account/rateLimits/read` result of `codex app-server`. */
-export function parseCodexRateLimits(result: unknown): Omit<ProviderUsage, 'fetchedAt'> {
+export function parseCodexRateLimits(result: unknown): Reading {
   const r = result as {
     rateLimits?: CodexLimit
     rateLimitsByLimitId?: Record<string, CodexLimit>
@@ -145,251 +166,394 @@ export function parseCodexRateLimits(result: unknown): Omit<ProviderUsage, 'fetc
     : r?.rateLimits
       ? [r.rateLimits]
       : []
-  if (limits.length === 0) throw new Error('Codex がレート制限を返しませんでした')
+  if (limits.length === 0) throw noLimits()
   const windows: UsageWindow[] = []
-  const notes: string[] = []
+  const notes: Msg[] = []
   const many = limits.length > 1
   for (const limit of limits) {
     const group = many ? (limit.limitName ?? limit.limitId ?? undefined) : undefined
-    for (const [slot, w] of [
-      ['primary', limit.primary],
-      ['secondary', limit.secondary]
-    ] as const) {
+    for (const slot of ['primary', 'secondary'] as const) {
+      const w = limit[slot]
       if (!w || typeof w.usedPercent !== 'number') continue
       windows.push({
         id: `${limit.limitId ?? 'codex'}-${slot}`,
-        label: `${durationLabel(w.windowDurationMins, slot === 'primary' ? '短期' : '長期')}枠`,
-        usedPercent: w.usedPercent,
+        label: durationLabel(w.windowDurationMins, slot),
+        usedPercent: percent(w.usedPercent),
         resetsAt: typeof w.resetsAt === 'number' ? w.resetsAt * 1000 : null,
         ...(group ? { group } : {})
       })
     }
-    if (limit.rateLimitReachedType) notes.push(`上限に到達: ${limit.rateLimitReachedType}`)
+    if (limit.rateLimitReachedType) notes.push(msg('note.limitReached', { what: limit.rateLimitReachedType }))
   }
   const resets = r.rateLimitResetCredits?.availableCount
-  if (typeof resets === 'number' && resets > 0) notes.push(`リセット権が ${resets} 回分あります`)
-  const plan = limits[0].planType ?? undefined
-  return {
-    id: 'codex',
-    name: 'ChatGPT',
-    source: 'Codex',
-    status: 'ok',
-    plan: plan ? plan.charAt(0).toUpperCase() + plan.slice(1) : undefined,
-    windows,
-    notes
-  }
+  if (typeof resets === 'number' && resets > 0) notes.push(msg('note.resetCredits', { n: resets }))
+  const plan = limits[0].planType
+  return { plan: plan ? capital(plan) : undefined, windows, notes }
 }
 
 type AgyBucket = { id?: string; name?: string; window?: string; remaining_fraction?: number; reset_time?: string }
 type AgyGroup = { name?: string; buckets?: AgyBucket[] }
 
 /** Reads `agy usage --json`. */
-export function parseAgyUsage(json: unknown): Omit<ProviderUsage, 'fetchedAt'> {
+export function parseAgyUsage(json: unknown): Reading {
   const r = json as { status?: string; response?: string; command?: { data?: { groups?: AgyGroup[] } } }
   const groups = r?.command?.data?.groups
   if (!Array.isArray(groups) || groups.length === 0) {
-    throw new Error(`Antigravity の使用量を読めませんでした: ${String(r?.response ?? r?.status ?? '').slice(0, 200)}`)
+    const said = String(r?.response ?? r?.status ?? '')
+    throw SIGNED_OUT.test(said) ? signedOut('gemini') : unreadable('agy', said)
   }
   const windows: UsageWindow[] = []
   for (const g of groups) {
     for (const b of g.buckets ?? []) {
       if (typeof b.remaining_fraction !== 'number') continue
-      const label = b.window === 'weekly' ? '週間枠' : b.window === '5h' ? '5時間枠' : (b.name ?? b.window ?? '枠')
-      const reset = b.reset_time ? Date.parse(b.reset_time) : NaN
       windows.push({
         id: b.id ?? `${g.name}-${b.window}`,
-        label,
-        usedPercent: Math.round((1 - b.remaining_fraction) * 1000) / 10,
-        resetsAt: Number.isFinite(reset) ? reset : null,
+        label:
+          b.window === 'weekly'
+            ? msg('window.weekly')
+            : b.window === '5h'
+              ? msg('window.hours', { n: 5 })
+              : (b.name ?? b.window ?? msg('window.plan')),
+        usedPercent: percent((1 - b.remaining_fraction) * 100),
+        resetsAt: timeOf(b.reset_time),
         group: g.name
       })
     }
   }
-  return { id: 'gemini', name: 'Gemini', source: 'Antigravity', status: 'ok', windows, notes: [] }
+  return { windows, notes: [] }
 }
 
-// ---------------------------------------------------------------- running the CLIs
+type CopilotQuota = { left?: number; unlimited?: boolean; hasQuota?: boolean; resetsAt: number | null }
 
-function exists(p: string): boolean {
-  try {
-    return fs.statSync(p).isFile()
-  } catch {
-    return false
+function copilotReading(quotas: Record<string, CopilotQuota>, plan?: string): Reading {
+  const labels = { premium_interactions: 'window.premium', chat: 'window.chat', completions: 'window.completions' } as const
+  const windows: UsageWindow[] = []
+  for (const id of ['premium_interactions', 'chat', 'completions'] as const) {
+    const q = quotas[id]
+    if (!q || typeof q.left !== 'number' || q.unlimited || q.hasQuota === false) continue
+    windows.push({ id, label: msg(labels[id]), usedPercent: percent(100 - q.left), resetsAt: q.resetsAt })
   }
+  if (windows.length === 0) throw noLimits()
+  return { plan, windows, notes: [] }
 }
 
-function versionKey(v: string): number[] {
-  return v.split(/[.+-]/).map((n) => Number(n) || 0)
+/** Reads `gh api copilot_internal/user`, which GitHub's own editors use for the same display. */
+export function parseCopilotUser(json: unknown): Reading {
+  const r = json as {
+    copilot_plan?: string
+    access_type_sku?: string
+    quota_reset_date_utc?: string
+    quota_snapshots?: Record<string, { percent_remaining?: number; unlimited?: boolean; has_quota?: boolean } | undefined>
+  }
+  const resetsAt = timeOf(r?.quota_reset_date_utc)
+  const quotas = Object.fromEntries(
+    Object.entries(r?.quota_snapshots ?? {}).map(([id, q]) => [
+      id,
+      { left: q?.percent_remaining, unlimited: q?.unlimited, hasQuota: q?.has_quota, resetsAt }
+    ])
+  )
+  const plan = /^free/.test(r?.access_type_sku ?? '') ? 'Free' : r?.copilot_plan && capital(r.copilot_plan.replace(/_/g, ' '))
+  return copilotReading(quotas, plan || undefined)
 }
 
-function newestOrcaRuntime(agent: string, exe: string): string | null {
-  const appData = process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming')
-  const root = path.join(appData, 'orca', 'agent-runtimes', agent)
-  try {
-    const versions = fs
-      .readdirSync(root)
-      .sort((a, b) => {
-        const ka = versionKey(a)
-        const kb = versionKey(b)
-        for (let i = 0; i < Math.max(ka.length, kb.length); i++) {
-          if ((ka[i] ?? 0) !== (kb[i] ?? 0)) return (kb[i] ?? 0) - (ka[i] ?? 0)
+/** Reads the `account.getQuota` result of the Copilot CLI's server. */
+export function parseCopilotQuota(result: unknown): Reading {
+  const r = result as {
+    quotaSnapshots?: Record<
+      string,
+      { remainingPercentage?: number; isUnlimitedEntitlement?: boolean; hasQuota?: boolean; resetDate?: string } | undefined
+    >
+  }
+  return copilotReading(
+    Object.fromEntries(
+      Object.entries(r?.quotaSnapshots ?? {}).map(([id, q]) => [
+        id,
+        {
+          left: q?.remainingPercentage,
+          unlimited: q?.isUnlimitedEntitlement,
+          hasQuota: q?.hasQuota,
+          resetsAt: timeOf(q?.resetDate)
         }
-        return 0
-      })
-    for (const v of versions) {
-      for (const candidate of [path.join(root, v, 'bin', exe), path.join(root, v, exe)]) {
-        if (exists(candidate)) return candidate
-      }
-    }
-  } catch {
-    // no Orca-managed runtime
-  }
-  return null
+      ])
+    )
+  )
 }
 
-const EXE = process.platform === 'win32' ? '.exe' : ''
-
-/** The executable to run for each CLI: the user's setting, a known install, or the bare name. */
-export function resolveBinaries(overrides: BinaryPaths = {}): Required<BinaryPaths> {
-  const home = os.homedir()
-  const localAppData = process.env.LOCALAPPDATA ?? path.join(home, 'AppData', 'Local')
-  const first = (...c: (string | null | undefined)[]) => c.find((p): p is string => !!p && exists(p))
+/** Reads `grok usage --json`. */
+export function parseGrokUsage(json: unknown): Reading {
+  const r = json as {
+    status?: string
+    plan?: string | null
+    period?: string | null
+    usedPercent?: number | null
+    resetsAt?: string | null
+    partialFailure?: unknown
+  }
+  if (r?.status === 'modelEndpoint') throw noLimits()
+  if (r?.status !== 'ok' || typeof r.usedPercent !== 'number' || r.partialFailure) {
+    throw unreadable('grok', JSON.stringify(json) ?? '')
+  }
+  const label: Msg =
+    r.period === 'weekly' ? msg('window.weekly') : r.period === 'monthly' ? msg('window.monthly') : msg('window.plan')
   return {
-    claude:
-      overrides.claude ||
-      first(path.join(home, '.local', 'bin', `claude${EXE}`), newestOrcaRuntime('claude', `claude${EXE}`)) ||
-      'claude',
-    codex:
-      overrides.codex ||
-      first(newestOrcaRuntime('codex', `codex${EXE}`), path.join(home, '.local', 'bin', `codex${EXE}`)) ||
-      'codex',
-    agy: overrides.agy || first(path.join(localAppData, 'agy', 'bin', `agy${EXE}`)) || 'agy'
+    plan: r.plan ?? undefined,
+    windows: [{ id: 'plan', label, usedPercent: percent(r.usedPercent), resetsAt: timeOf(r.resetsAt) }],
+    notes: []
   }
 }
 
-function notFound(cmd: string, e: NodeJS.ErrnoException): Error {
-  return e.code === 'ENOENT'
-    ? new Error(`${path.basename(cmd)} が見つかりません。設定で実行ファイルのパスを指定してください`)
-    : e
-}
+const amount = (s: string) => Number(s.replace(/,/g, ''))
 
-/** Runs `cmd args` without a shell and answers its stdout. */
-function run(cmd: string, args: string[], timeoutMs = TIMEOUT_MS): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd: os.tmpdir(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
-    let out = ''
-    let err = ''
-    const timer = setTimeout(() => {
-      child.kill()
-      reject(new Error(`${path.basename(cmd)} が ${timeoutMs / 1000} 秒以内に応答しませんでした`))
-    }, timeoutMs)
-    child.stdout.on('data', (d) => (out += d))
-    child.stderr.on('data', (d) => (err += d))
-    child.on('error', (e) => {
-      clearTimeout(timer)
-      reject(notFound(cmd, e))
-    })
-    child.on('close', (code) => {
-      clearTimeout(timer)
-      if (code === 0 || out.trim()) resolve(out)
-      else reject(new Error(`${path.basename(cmd)} が終了コード ${code} で終了: ${err.trim().slice(0, 300)}`))
-    })
-  })
-}
-
-/** The last JSON object printed on stdout (CLIs may print a banner first). */
-function lastJson(out: string): unknown {
-  const trimmed = out.trim()
-  try {
-    return JSON.parse(trimmed)
-  } catch {
-    const lines = trimmed.split(/\r?\n/).reverse()
-    for (const l of lines) {
-      try {
-        return JSON.parse(l)
-      } catch {
-        // keep looking
+/** Reads the text of `amp usage`. The account name on its first line is left alone. */
+export function parseAmpUsage(text: string, now: number = Date.now()): Reading {
+  const plain = text.replace(/\u001b\[[0-9;]*m/g, '').replace(/\*\*/g, '')
+  const windows: UsageWindow[] = []
+  const notes: Msg[] = []
+  let plan: string | undefined
+  for (const line of plain.split(/\r?\n/)) {
+    const free = /^\s*Amp Free:\s*(?:\$([\d.,]+)\s*\/\s*\$([\d.,]+)|([\d.]+)%)\s*remaining/i.exec(line)
+    if (free) {
+      const left = free[3] !== undefined ? Number(free[3]) : (amount(free[1]) / amount(free[2])) * 100
+      if (Number.isFinite(left)) {
+        windows.push({ id: 'free', label: msg('window.ampFree'), usedPercent: percent(100 - left), resetsAt: null })
       }
+      continue
     }
-    throw new Error(`JSON を読めませんでした: ${trimmed.slice(0, 200)}`)
+    const tier = /^\s*Amp (.+?) Tier:/i.exec(line)
+    if (tier) {
+      plan = tier[1]
+      const until = /\bperiod \S+ to (\d{4}-\d{2}-\d{2})\b/i.exec(line)?.[1]
+      const days = /\bin (\d+) days?\b/i.exec(line)?.[1]
+      const resetsAt = timeOf(until) ?? (days ? now + Number(days) * 86_400_000 : null)
+      for (const [id, label, m] of [
+        ['agent', 'window.ampAgent', /agent usage \$([\d.,]+) of \$([\d.,]+) remaining/i.exec(line)],
+        ['orb', 'window.ampOrb', /orb usage ([\d.,]+)h of ([\d.,]+)h/i.exec(line)]
+      ] as const) {
+        const left = m ? (amount(m[1]) / amount(m[2])) * 100 : NaN
+        if (Number.isFinite(left)) windows.push({ id, label: msg(label), usedPercent: percent(100 - left), resetsAt })
+      }
+      continue
+    }
+    // Credits are bought, not refilled, so there is no percentage to show.
+    const credits = /^\s*(Individual credits|Workspace [^:]+):\s*(\$[\d.,]+)\s*remaining/i.exec(line)
+    if (credits) notes.push(msg('note.left', { what: credits[1], left: credits[2] }))
   }
+  if (windows.length === 0 && notes.length === 0) {
+    throw SIGNED_OUT.test(plain) ? signedOut('amp') : unreadable('amp', plain)
+  }
+  return { plan, windows, notes }
 }
 
-export async function fetchClaude(bin: string): Promise<Omit<ProviderUsage, 'fetchedAt'>> {
+// ---------------------------------------------------------------- asking the CLIs
+
+/** The last JSON object printed on stdout (CLIs may print a banner first), if there is one. */
+function lastJson(out: string): unknown {
+  const text = out.trim()
+  for (const candidate of [text, ...text.split(/\r?\n/).reverse()]) {
+    try {
+      const value: unknown = JSON.parse(candidate)
+      if (value && typeof value === 'object') return value
+    } catch {
+      // keep looking
+    }
+  }
+  return undefined
+}
+
+/** The error for a CLI that printed no usable answer. */
+function failed(id: ProviderId, bin: string, r: RunResult): UsageError {
+  const said = (r.err.trim() || r.out.trim()).replace(/\s+/g, ' ').slice(0, 200)
+  if (SIGNED_OUT.test(said)) return signedOut(id)
+  return new UsageError('error', msg('error.exit', { cmd: nameOf(bin), code: r.code ?? '-', text: said || '-' }))
+}
+
+export async function fetchClaude(bin: string): Promise<Reading> {
   // /usage is a local command: it never reaches a model. --model haiku and --max-turns 1 only cap
   // the cost if a future Claude Code ever treated it as a prompt; parseClaudeUsage then refuses it.
-  const out = await run(bin, [
-    '-p',
-    '/usage',
-    '--output-format',
-    'json',
-    '--model',
-    'haiku',
-    '--max-turns',
-    '1',
-    '--no-session-persistence'
-  ])
-  return parseClaudeUsage(lastJson(out))
+  const args = ['-p', '/usage', '--output-format', 'json', '--model', 'haiku', '--max-turns', '1', '--no-session-persistence']
+  const r = await run(bin, args, TIMEOUT_MS)
+  const json = lastJson(r.out)
+  if (json === undefined) throw failed('claude', bin, r)
+  return parseClaudeUsage(json)
 }
 
-export function fetchCodex(bin: string, timeoutMs = TIMEOUT_MS): Promise<Omit<ProviderUsage, 'fetchedAt'>> {
+type RpcMessage = { id?: number; result?: unknown; error?: { message?: string } }
+/** How messages are cut out of a stream: one per line, or behind `Content-Length` headers. */
+type Framing = 'lines' | 'headers'
+
+/** Asks a CLI that speaks JSON-RPC on stdin/stdout, step by step, and answers the last result. */
+function rpc(
+  id: ProviderId,
+  bin: string,
+  args: string[],
+  framing: Framing,
+  steps: { method: string; params?: object; before?: object }[]
+): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, ['app-server'], { cwd: os.tmpdir(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
-    let buf = ''
+    const child = start(bin, args, 'pipe')
+    const cmd = nameOf(bin)
+    let buffer = Buffer.alloc(0)
     let err = ''
+    let step = 0
     let settled = false
-    const finish = (fn: () => void) => {
+    const finish = (done: () => void) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      child.stdin.end()
-      child.kill()
-      fn()
+      child.stdin?.end()
+      stop(bin, child)
+      done()
     }
-    const send = (msg: object) => child.stdin.write(JSON.stringify(msg) + '\n')
     const timer = setTimeout(
-      () => finish(() => reject(new Error(`codex app-server が ${timeoutMs / 1000} 秒以内に応答しませんでした`))),
-      timeoutMs
+      () => finish(() => reject(new UsageError('error', msg('error.timeout', { cmd, n: TIMEOUT_MS / 1000 })))),
+      TIMEOUT_MS
     )
-    child.on('error', (e) => finish(() => reject(notFound(bin, e))))
-    child.on('close', (code) =>
-      finish(() => reject(new Error(`codex app-server が終了しました (${code}): ${err.trim().slice(0, 300)}`)))
-    )
-    child.stderr.on('data', (d) => (err += d))
-    child.stdout.on('data', (d) => {
-      buf += d
-      let i: number
-      while ((i = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, i).trim()
-        buf = buf.slice(i + 1)
-        if (!line) continue
-        let msg: { id?: number; result?: unknown; error?: { message?: string } }
-        try {
-          msg = JSON.parse(line)
-        } catch {
-          continue
+    const write = (message: object) => {
+      const body = JSON.stringify({ jsonrpc: '2.0', ...message })
+      child.stdin?.write(framing === 'lines' ? `${body}\n` : `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`)
+    }
+    const ask = () => {
+      const { before, method, params } = steps[step]
+      if (before) write(before)
+      write({ id: step + 1, method, ...(params ? { params } : {}) })
+    }
+    const take = (): string | undefined => {
+      if (framing === 'lines') {
+        const end = buffer.indexOf('\n')
+        if (end < 0) return undefined
+        const line = buffer.subarray(0, end).toString('utf8')
+        buffer = buffer.subarray(end + 1)
+        return line
+      }
+      const end = buffer.indexOf('\r\n\r\n')
+      if (end < 0) return undefined
+      const length = Number(/Content-Length:\s*(\d+)/i.exec(buffer.subarray(0, end).toString('latin1'))?.[1] ?? 0)
+      if (buffer.length < end + 4 + length) return undefined
+      const body = buffer.subarray(end + 4, end + 4 + length).toString('utf8')
+      buffer = buffer.subarray(end + 4 + length)
+      return body
+    }
+    child.on('error', (e) => finish(() => reject(startError(bin, e))))
+    child.on('close', (code) => finish(() => reject(failed(id, bin, { code, out: '', err }))))
+    // Writing to a CLI that has already gone; `close` reports why.
+    child.stdin?.on('error', () => {})
+    child.stderr?.on('data', (d: Buffer) => (err += d.toString('utf8')))
+    child.stdout?.on('data', (d: Buffer) => {
+      buffer = Buffer.concat([buffer, d])
+      for (let text = take(); text !== undefined && !settled; text = take()) {
+        const message = lastJson(text) as RpcMessage | undefined
+        if (message?.id !== step + 1) continue
+        if (message.error) {
+          const said = message.error.message ?? '-'
+          return finish(() =>
+            reject(SIGNED_OUT.test(said) ? signedOut(id) : new UsageError('error', msg('error.said', { cmd, text: said })))
+          )
         }
-        if (msg.id === 1) {
-          if (msg.error) return finish(() => reject(new Error(`codex: ${msg.error?.message}`)))
-          send({ method: 'initialized' })
-          send({ id: 2, method: 'account/rateLimits/read' })
-        } else if (msg.id === 2) {
-          if (msg.error) return finish(() => reject(new Error(`codex: ${msg.error?.message ?? 'エラー'}`)))
-          const result = msg.result
-          finish(() => {
-            try {
-              resolve(parseCodexRateLimits(result))
-            } catch (e) {
-              reject(e)
-            }
-          })
-        }
+        step++
+        if (step === steps.length) return finish(() => resolve(message.result))
+        ask()
       }
     })
-    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'orca-ai-usage-monitor', version: '0.1.0' } } })
+    ask()
   })
 }
 
-export async function fetchGemini(bin: string): Promise<Omit<ProviderUsage, 'fetchedAt'>> {
-  return parseAgyUsage(lastJson(await run(bin, ['usage', '--json'])))
+export async function fetchCodex(bin: string): Promise<Reading> {
+  const clientInfo = { name: 'orca-ai-usage-monitor', version: '0.2.0' }
+  return parseCodexRateLimits(
+    await rpc('codex', bin, ['app-server'], 'lines', [
+      { method: 'initialize', params: { clientInfo } },
+      { before: { method: 'initialized' }, method: 'account/rateLimits/read' }
+    ])
+  )
+}
+
+export async function fetchGemini(bin: string): Promise<Reading> {
+  const r = await run(bin, ['usage', '--json'], TIMEOUT_MS)
+  const json = lastJson(r.out)
+  if (json === undefined) throw failed('gemini', bin, r)
+  return parseAgyUsage(json)
+}
+
+async function fetchCopilotFromGh(gh: string): Promise<Reading> {
+  const r = await run(gh, ['api', 'copilot_internal/user'], TIMEOUT_MS)
+  // GitHub answers 403 or 404 for an account that has no Copilot.
+  if (/HTTP 40[34]/.test(r.err)) throw noLimits()
+  const json = r.code === 0 ? lastJson(r.out) : undefined
+  if (json === undefined) throw failed('copilot', gh, r)
+  return parseCopilotUser(json)
+}
+
+async function fetchCopilotFromCli(copilot: string): Promise<Reading> {
+  const args = ['--headless', '--no-auto-update', '--log-level', 'error', '--stdio']
+  return parseCopilotQuota(await rpc('copilot', copilot, args, 'headers', [{ method: 'account.getQuota', params: {} }]))
+}
+
+/** `gh` answers in a second; the Copilot CLI's server takes several, so it only stands in. */
+export async function fetchCopilot(gh: string | null, copilot: () => string | null): Promise<Reading> {
+  let reason = new UsageError('missing', msg('error.missing', { cmd: 'gh' }))
+  if (gh) {
+    try {
+      return await fetchCopilotFromGh(gh)
+    } catch (e) {
+      if (!(e instanceof UsageError) || e.state === 'error') throw e
+      reason = e
+    }
+  }
+  const bin = copilot()
+  if (!bin) throw reason
+  return fetchCopilotFromCli(bin)
+}
+
+const grokWithUsage = new Set<string>()
+
+export async function fetchGrok(bin: string): Promise<Reading> {
+  // An older Grok, or another tool named `grok`, would take "usage" for a prompt and spend the
+  // person's quota on it. Its help says whether the command exists, without reaching a model.
+  if (!grokWithUsage.has(bin)) {
+    const help = await run(bin, ['usage', '--help'], TIMEOUT_MS)
+    if (!/usage limit/i.test(help.out) || !/--json\b/.test(help.out)) {
+      throw new UsageError('unavailable', msg('error.noUsageCommand', { cmd: 'grok' }))
+    }
+    grokWithUsage.add(bin)
+  }
+  const r = await run(bin, ['usage', '--json'], TIMEOUT_MS)
+  const json = r.code === 0 ? lastJson(r.out) : undefined
+  if (json !== undefined) return parseGrokUsage(json)
+  if (/managed by your team/i.test(r.out + r.err)) throw noLimits()
+  // What it says without a sign-in; it has no message of its own for that.
+  if (/can't show your plan's usage here/i.test(r.err)) throw signedOut('grok')
+  throw failed('grok', bin, r)
+}
+
+export async function fetchAmp(bin: string): Promise<Reading> {
+  const r = await run(bin, ['usage'], TIMEOUT_MS)
+  if (r.code !== 0) throw failed('amp', bin, r)
+  return parseAmpUsage(r.out)
+}
+
+/** The person's own paths, by CLI; an empty one means "look for it". */
+export type CliPaths = Partial<Record<Cli, string>>
+
+/** Reads one service from this computer's CLIs. */
+export async function readUsage(id: ProviderId, paths: CliPaths = {}): Promise<Reading> {
+  const find = (cli: Cli): string => {
+    const bin = findCli(cli, paths[cli])
+    if (!bin) throw new UsageError('missing', msg('error.missing', { cmd: paths[cli] || cli }))
+    return bin
+  }
+  switch (id) {
+    case 'claude':
+      return fetchClaude(find('claude'))
+    case 'codex':
+      return fetchCodex(find('codex'))
+    case 'gemini':
+      return fetchGemini(find('agy'))
+    case 'copilot':
+      return fetchCopilot(findCli('gh', paths.gh), () => findCli('copilot'))
+    case 'grok':
+      return fetchGrok(find('grok'))
+    case 'amp':
+      return fetchAmp(find('amp'))
+  }
 }

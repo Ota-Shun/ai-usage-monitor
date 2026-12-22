@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "ai-usage-monitor",
   "name": "AI Usage Monitor",
-  "version": "0.1.0",
-  "description": "Claude・ChatGPT (Codex)・Gemini (Antigravity) の使用量上限をサイドバーとステータスバーに表示します。",
+  "version": "0.2.0",
+  "description": "Claude・ChatGPT・Gemini・Copilot・Grok・Amp の使用量上限を、ログイン中のものだけ自動で表示します。/ Usage limits of the AI services you are signed in to, in the sidebar and the status bar.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -14,26 +14,40 @@
     "panels": [
       {
         "id": "ai-usage-monitor",
-        "title": "AI 使用量",
+        "title": "AI 使用量 (AI Usage)",
         "icon": "gauge",
         "entry": "src/panel.tsx",
         "ui": "components"
       }
     ],
     "commands": [
-      { "id": "aiUsage.refresh", "title": "AI 使用量: 今すぐ再取得" }
+      { "id": "aiUsage.refresh", "title": "AI 使用量: 今すぐ再取得 (AI Usage: refresh now)" }
     ],
     "statusBarItems": [
-      { "id": "summary", "text": "AI 使用量", "icon": "gauge", "tooltip": "AI 使用量 (クリックで再取得)", "command": "aiUsage.refresh" }
+      { "id": "summary", "text": "AI Usage", "icon": "gauge", "tooltip": "AI 使用量 (AI Usage)", "command": "aiUsage.refresh" }
     ],
     "settings": [
-      { "key": "refreshMinutes", "title": "更新間隔 (分)", "type": "integer", "default": 5, "minimum": 1, "maximum": 120 },
-      { "key": "enableClaude", "title": "Claude を表示", "type": "boolean", "default": true },
-      { "key": "enableCodex", "title": "ChatGPT (Codex) を表示", "type": "boolean", "default": true },
-      { "key": "enableGemini", "title": "Gemini (Antigravity) を表示", "type": "boolean", "default": true },
-      { "key": "claudePath", "title": "claude の実行ファイル", "description": "空欄なら自動で探します", "type": "string", "default": "", "placeholder": "claude" },
-      { "key": "codexPath", "title": "codex の実行ファイル", "description": "空欄なら Orca 同梱の Codex を自動で探します", "type": "string", "default": "", "placeholder": "codex" },
-      { "key": "agyPath", "title": "agy の実行ファイル", "description": "空欄なら自動で探します", "type": "string", "default": "", "placeholder": "agy" }
+      {
+        "key": "language",
+        "title": "表示言語 / Language",
+        "type": "string",
+        "enum": ["auto", "ja", "en"],
+        "enumLabels": ["Orca に合わせる / Same as Orca", "日本語", "English"],
+        "default": "auto"
+      },
+      { "key": "refreshMinutes", "title": "更新間隔 (分) / Refresh interval (minutes)", "type": "integer", "default": 5, "minimum": 1, "maximum": 120 },
+      { "key": "enableClaude", "title": "Claude を表示 / Show Claude", "type": "boolean", "default": true },
+      { "key": "enableCodex", "title": "ChatGPT (Codex) を表示 / Show ChatGPT (Codex)", "type": "boolean", "default": true },
+      { "key": "enableGemini", "title": "Gemini (Antigravity) を表示 / Show Gemini (Antigravity)", "type": "boolean", "default": true },
+      { "key": "enableCopilot", "title": "Copilot (GitHub) を表示 / Show Copilot (GitHub)", "type": "boolean", "default": true },
+      { "key": "enableGrok", "title": "Grok を表示 / Show Grok", "type": "boolean", "default": true },
+      { "key": "enableAmp", "title": "Amp を表示 / Show Amp", "type": "boolean", "default": true },
+      { "key": "claudePath", "title": "claude の場所 / Path to claude", "description": "空欄なら自動で探します / Leave empty to find it automatically", "type": "string", "default": "", "placeholder": "claude" },
+      { "key": "codexPath", "title": "codex の場所 / Path to codex", "description": "空欄なら自動で探します / Leave empty to find it automatically", "type": "string", "default": "", "placeholder": "codex" },
+      { "key": "agyPath", "title": "agy の場所 / Path to agy", "description": "空欄なら自動で探します / Leave empty to find it automatically", "type": "string", "default": "", "placeholder": "agy" },
+      { "key": "ghPath", "title": "gh の場所 / Path to gh", "description": "空欄なら自動で探します / Leave empty to find it automatically", "type": "string", "default": "", "placeholder": "gh" },
+      { "key": "grokPath", "title": "grok の場所 / Path to grok", "description": "空欄なら自動で探します / Leave empty to find it automatically", "type": "string", "default": "", "placeholder": "grok" },
+      { "key": "ampPath", "title": "amp の場所 / Path to amp", "description": "空欄なら自動で探します / Leave empty to find it automatically", "type": "string", "default": "", "placeholder": "amp" }
     ]
   },
   "capabilities": [
