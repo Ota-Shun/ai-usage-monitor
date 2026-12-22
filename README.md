@@ -8,7 +8,8 @@ Orca のサイドバーとステータスバーに、次の 3 サービスの使
 | ChatGPT | Codex | `codex app-server` の `account/rateLimits/read` |
 | Gemini (Gemini 4) | Antigravity | `agy usage --json` |
 
-どれも各 CLI が自分のログインで問い合わせます。このプラグインはトークンやパスワードを読み取りも送信もしません。
+どれも各 CLI が自分のログインで問い合わせます。
+このプラグインはトークンやパスワードを読み取りも送信もしません。
 
 ## 表示内容
 
