@@ -3,6 +3,7 @@
 日本語 | [English](README.en.md)
 
 Orca のサイドバーに、AI サービス 15 種類の使用量上限を表示します。
+
 リセット前に上限に達しそうなときは、ステータスバーでも知らせます。
 
 Windows・macOS・Linux に対応しています。
@@ -13,7 +14,7 @@ Windows・macOS・Linux に対応しています。
 
 | 表示名 | 取得元 | 取得方法 |
 | --- | --- | --- |
-| Claude | Claude Code | `claude -p /usage --output-format json`（ローカルコマンドなのでモデルは呼ばれず、費用は 0） |
+| Claude | Claude Code | `claude -p /usage --output-format json` |
 | ChatGPT | Codex | `codex app-server` の `account/rateLimits/read` |
 | Gemini | Antigravity | `agy usage --json` |
 | Copilot | GitHub | `gh api copilot_internal/user`。`gh` が使えないときは Copilot CLI の `account.getQuota` |
@@ -22,16 +23,18 @@ Windows・macOS・Linux に対応しています。
 | Muse | Muse CLI | `muse usage --json`（1.4.13 以降） |
 
 どれも各 CLI が、CLI に保存されているログインで問い合わせます。
-これらのサービスでは、プラグインがトークンやパスワードを読み取ることも送ることもありません。
+
 
 ### オンにすると表示
 
 使用量を出すコマンドがないサービスは、そのサービスのサーバーに直接問い合わせます。
-ログイン情報か API キーが必要なので、最初はオフです。
+
+ログイン情報か API キーが必要なので最初はオフとなります。
 
 | 表示名 | 使うもの | 送り先 |
 | --- | --- | --- |
-| Cursor | Cursor アプリのログイン情報（`state.vscdb`）。使えなければ Cursor CLI の `auth.json` | `cursor.com` |
+| Cursor | Cursor アプリのログイン情報（`state.vscdb`）
+使えなければ Cursor CLI の `auth.json` | `cursor.com` |
 | Kimi | Kimi CLI のログイン情報（`~/.kimi-code/credentials/kimi-code.json`） | `api.kimi.com` |
 | Gemini CLI | Gemini CLI のログイン情報（`~/.gemini/oauth_creds.json`） | `cloudcode-pa.googleapis.com` |
 | OpenCode Go | API キー | `opencode.ai` |
