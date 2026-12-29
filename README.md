@@ -3,6 +3,7 @@
 日本語 | [English](README.en.md)
 
 Orca のサイドバーとステータスバーに、AI サービス 15 種類の使用量上限を表示します。
+
 Windows・macOS・Linux に対応しています。
 
 ## 対応サービス
