@@ -4,7 +4,7 @@
 
 Shows the usage limits of 15 AI services in Orca's sidebar.
 
-It also warns you in the status bar when, at the current pace, a limit will run out before it resets.
+It also warns you in the status bar when, at the current pace, you will reach a limit before it resets.
 
 Works on Windows, macOS and Linux.
 
@@ -15,9 +15,9 @@ Works on Windows, macOS and Linux.
 | Service | Source | How it is read |
 | --- | --- | --- |
 | Claude | Claude Code | `claude -p /usage --output-format json`<br>(a local command: no model is called and it costs nothing) |
-| ChatGPT | Codex | `account/rateLimits/read` of `codex app-server` |
+| ChatGPT | Codex | `account/rateLimits/read` via `codex app-server` |
 | Gemini | Antigravity | `agy usage --json` |
-| Copilot | GitHub | `gh api copilot_internal/user`,<br>or `account.getQuota` of the Copilot CLI when `gh` cannot be used |
+| Copilot | GitHub | `gh api copilot_internal/user`,<br>or `account.getQuota` via the Copilot CLI when `gh` cannot be used |
 | Grok | Grok CLI | `grok usage --json` |
 | Amp | Amp CLI | `amp usage` |
 | Muse | Muse CLI | `muse usage --json` (1.4.13 or later) |
@@ -26,7 +26,7 @@ Each CLI uses the login it has saved. For these services the plugin never reads 
 
 ### Shown when you turn them on
 
-Services without a command that reports usage are queried directly on their own servers. This requires your saved login or an API key, so they are off by default.
+For services without a command that reports usage, the plugin queries their servers directly. Because this requires your saved login or an API key, these services are off by default.
 
 | Service | What it uses | Sent to |
 | --- | --- | --- |
@@ -39,22 +39,11 @@ Services without a command that reports usage are queried directly on their own 
 | MiniMax | API key | `platform.minimax.io`<br>(`www.minimaxi.com` for China) |
 | DeepSeek | API key | `api.deepseek.com`<br>(it has no limits, so your balance is shown) |
 
-- Saved logins are only read. The plugin never changes or renews them.
-- API keys are kept in Orca's encrypted storage. You can remove them in the panel, even while the service is off.
+- The plugin only reads saved logins. It never changes or refreshes them.
+- API keys are kept in Orca's encrypted storage. You can remove a key from the panel even while its service is off.
 - For Z.ai and MiniMax, the global and China sites have separate keys. To use the China site, switch the site in the settings before you enter the key.
-- Saved logins and keys go only to the addresses in the table, and never into logs or the stored usage data.
+- Saved logins and keys are sent only to the hosts in the table, and are never written to logs or the stored usage data.
 - Browser cookies are never read.
-
-### What has been tested
-
-| Service | Tested with a real account |
-| --- | --- |
-| Claude, ChatGPT, Gemini | Yes, on Windows |
-| Copilot | Yes, on Windows and Linux |
-| Grok, Amp | Only while signed out |
-| Muse and the eight services you turn on yourself | Not yet |
-
-The untested parts are built from published output formats and Orca's source code. The plugin has not been tested on a real Mac.
 
 ## What you see
 
@@ -62,57 +51,57 @@ The untested parts are built from published output formats and Orca's source cod
 
 Each service has a card that shows:
 
-- a bar for each limit (5-hour, weekly and so on), yellow from 70% and red from 90%
+- a bar and a percentage for each limit (5-hour, weekly and so on); the percentage turns yellow at 70% and red at 90%
 - the time until it resets
-- when the limit will run out, if it will at the current pace
+- when you will reach the limit at the current pace, if that is before it resets
 - your plan
 
-When a service cannot be read, its card shows why in red and keeps the last values with the time they were read.
+When the usage of a service cannot be read, its card shows why in red and keeps the last values with the time they were read.
 
-All services are read together, so the time of the last update is shown once, at the bottom of the panel. A setting adds the time to each card.
+The usage of all services is read together, so the time of the last update is shown once, at the bottom of the panel. You can also show the time on each card by turning on a setting.
 
 ### Status bar
 
-You can choose when it appears. Click it to refresh.
+You can choose when the plugin's status bar item appears. Click it to refresh.
 
 | Setting | What it shows |
 | --- | --- |
 | Only as a warning (default) | `Claude limit in ~45 min` |
-| Always | `Claude 36% · GPT 11% · Gemini 11%`<br>(the limit closest to running out for each service) |
+| Always | `Claude 36% · GPT 11% · Gemini 11%`<br>(the limit with the highest usage for each service) |
 | Never | Nothing |
 
-When there is no room for all, the most urgent or highest ones stay and the rest are counted, as in `+3`.
+When there is not enough room, the services closest to a limit or with the highest usage are shown first, and the rest are shown as a count such as `+3`.
 
 ### Command palette
 
-"AI Usage: refresh now" reads everything again at once.
+"AI Usage: refresh now" refreshes all services immediately.
 
 ### Forecast
 
-The forecast assumes that your average pace since the window began will continue. It appears only in these two cases:
+The forecast assumes that your average pace since the current usage window began will continue. It appears only in these two cases:
 
 | Case | What it shows |
 | --- | --- |
-| The limit runs out before it resets | At this pace, you will reach the limit around 10:40 PM |
-| Usage is at 90% or more (red), but the limit will last | Resets in 17m · about 95% used<br>(the usage expected at the reset) |
+| You will reach the limit before it resets | At this pace, you will reach the limit around 10:40 PM |
+| 90% or more used (red), but the limit will not be reached | Resets in 17m · about 95% used<br>(the expected usage at reset) |
 
 This is an estimate. It will be off when you suddenly start or stop using a service.
 
-- To avoid false alarms in a window that has just begun, the plugin counts at least 10% of the window as elapsed, and at least one day for windows longer than a day.
+- To avoid false alarms in a window that has just begun, the plugin treats at least 10% of the window as elapsed. For windows longer than a day, it uses 10% or one day, whichever is longer.
 - There is no forecast when the length of the window or its reset time is unknown, as with Gemini CLI and Amp Free.
-- There is also none when a card shows old values because the service could not be read.
+- There is also no forecast when a card shows the last values because the usage could not be read.
 
 ### Display language
 
 The plugin supports Japanese and English. It follows Orca's display language, or you can choose one in the settings.
 
-- After you change Orca's language, the status bar follows once you open the panel.
+- After you change Orca's language, the status bar item updates once you open the panel.
 - Relative times such as "3 min ago" are formatted by Orca, so they stay in Orca's language even if you choose another one for the plugin.
-- The names of the panel, the command and the settings cannot change with the language, so they are shown in both.
+- The names of the panel, the command and the settings cannot switch with the display language, so they are shown in both Japanese and English.
 
 ## Choosing which services to show
 
-Services that are read through a CLI appear automatically once you sign in. If you sign in to another one later, it is added on the next refresh.
+Services whose usage is read through a CLI appear automatically once you sign in. If you sign in to another one later, it is added on the next refresh.
 
 Open "Services" at the bottom of the panel to see the status of each service and to show or hide it with a switch.
 
@@ -121,8 +110,8 @@ Open "Services" at the bottom of the panel to see the status of each service and
 
 | State | Meaning |
 | --- | --- |
-| Signed in | Its card is shown |
-| Key set | Its card is shown, read with the API key you saved |
+| Signed in | The card is shown |
+| Key set | The card is shown. Usage is read with the API key you saved |
 | Signed out | You are not signed in, or your login has expired. How to sign in is shown |
 | No key | No API key has been entered yet |
 | No CLI | The CLI was not found |
@@ -142,9 +131,9 @@ If you are signed out of a service you were using, its card stays for 24 hours w
 | macOS | `orca` | Register it in Settings → General → Orca CLI |
 | Linux | `orca-ide` | Nothing to do for `.deb` and `.rpm`. For the AppImage, register it in Settings → General → Orca CLI |
 
-On Linux the name differs because the Orca screen reader already owns `orca`.
+On Linux, the name differs because the Orca screen reader already uses `orca`.
 
-Read `orca` below as `orca-ide` there. Inside Orca's own terminals, plain `orca` works.
+On Linux, replace `orca` with `orca-ide` in the commands below. Inside Orca's own terminals, `orca` works as is.
 
 ### 2. Install the plugin
 
@@ -155,7 +144,7 @@ orca plugin install Ota-Shun/ai-usage-monitor
 The plugin runs code, so it needs your approval first.
 
 1. The command above lists the permissions the plugin needs.
-2. Check the list, then run the command it prints with `--approve <fingerprint>`.
+2. Check the list, then run the printed command, which includes `--approve <fingerprint>`.
 
 The permissions are:
 
@@ -177,7 +166,7 @@ Version 0.3.0 adds a permission for encrypted key storage, so updating from 0.2.
 
 ### 3. Install the CLIs you use and sign in
 
-Run only the ones for the services you use.
+Run only the commands for the services you use.
 
 **macOS / Linux**
 
@@ -248,7 +237,7 @@ For Gemini on Windows, follow the [official steps](https://antigravity.google/do
 
 The plugin looks for the CLIs in your `PATH` and in the usual install folders.
 
-Orca started from the Dock or an app menu may get only part of your `PATH`. CLIs in these places are still found without any setting:
+When you start Orca from the Dock or an app menu, it may get only part of your `PATH`. CLIs in these places are still found without any configuration:
 
 - **Everywhere**: `~/.local/bin`, `~/.bun/bin`, `~/.cargo/bin`, `~/.grok/bin`, `~/.amp/bin`, and the CLIs Orca installed itself
 - **Windows**: the folders of npm, pnpm, Volta, Scoop and WinGet, plus GitHub CLI, Antigravity and Muse
@@ -257,7 +246,7 @@ Orca started from the Dock or an app menu may get only part of your `PATH`. CLIs
 
 ### WSL
 
-Only the CLIs on the side where Orca runs are used.
+The plugin uses only the CLIs in the environment where Orca runs (Windows or WSL).
 
 Orca for Windows does not see a CLI that is installed only inside WSL. Install it on Windows too and sign in there.
 
@@ -283,23 +272,23 @@ Find them in Settings → Plugins → AI Usage Monitor.
 | Show the source and plan | Adds a line such as "Codex · Plus" to each card | On |
 | Show when each service was read | Adds the time to each card | Off |
 | Show each service | The same switches as in the panel | Depends on the service |
-| Site for Z.ai and MiniMax | Global or China | Global |
-| Paths to the CLIs | `claude` `codex` `agy` `gh` `grok` `amp` `muse`<br>(for Codex, the copy that comes with Orca is preferred) | Found automatically |
+| Site for Z.ai and MiniMax | Global: `z.ai`, `minimax.io`<br>China: `bigmodel.cn`, `minimaxi.com` | Global |
+| Paths to the CLIs | `claude` `codex` `agy` `gh` `grok` `amp` `muse`<br>(for Codex, the latest version that comes with Orca is preferred) | Found automatically |
 
 ## Troubleshooting
 
-- **"No CLI"**<br>Find the CLI in a terminal and enter its path under "Path to …" in the settings. Use `which claude` on macOS and Linux, `where.exe claude` on Windows.
-- **"Signed out"**<br>Sign in with the command shown, then press refresh.
+- **"No CLI"**<br>Find the CLI in a terminal and enter its path under "Path to …" in the settings. Use `which claude` on macOS and Linux, or `where.exe claude` on Windows.
+- **"Signed out"**<br>Sign in with the command shown, then click Refresh.
 - **Claude stays "Signed out"**<br>With only an API key there are no limits to show. Sign in with a subscription.
 - **Grok or Muse says "No limits reported"**<br>Older versions have no usage command. Update the CLI.
-- **Kimi or Gemini CLI says "Your login has expired"**<br>The CLI renews its login when you use it. Start it once. A Gemini CLI login lasts about an hour.
-- **Cursor stays "Signed out"**<br>Sign in with the Cursor app. If you only use the Cursor CLI, it may not save its login in `auth.json`, and then the plugin cannot read it.
+- **Kimi or Gemini CLI says "Your login has expired"**<br>The CLI refreshes its login when you use it, so start it once. A Gemini CLI login expires after about an hour.
+- **Cursor stays "Signed out"**<br>Sign in with the Cursor app. If you only use the Cursor CLI, it may not save its login in `auth.json`, in which case the plugin cannot read it.
 - **"The API key was not accepted"**<br>Remove the key in the panel and enter it again. For Z.ai and MiniMax, also check that the site in the settings matches your account.
 - **Logs**<br>`orca plugin logs <plugin name>`
 
 ## Services that are not supported
 
-For Kiro and Augment, no way was found to read usage without calling a model.
+We have not found a way to read usage for Kiro or Augment without calling a model.
 
 ## Development
 
