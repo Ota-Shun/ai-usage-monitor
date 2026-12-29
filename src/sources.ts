@@ -1,6 +1,6 @@
 /// <reference types="node" />
-// How each service's usage is read. Every source asks the service's own CLI, which uses its own
-// sign-in: this plugin never reads or sends any token itself.
+// How each service's usage is read. Every source here asks the service's own CLI, which uses its own
+// sign-in, so no token passes through this plugin. The services without such a command are in web.ts.
 //
 //   Claude  : `claude -p /usage --output-format json`  (a local command: no model turn, $0)
 //   ChatGPT : `codex app-server` JSON-RPC `account/rateLimits/read`
@@ -8,30 +8,17 @@
 //   Copilot : `gh api copilot_internal/user`, or the Copilot CLI's server, `account.getQuota`
 //   Grok    : `grok usage --json`
 //   Amp     : `amp usage`
+//   Muse    : `muse usage --json`
 import { findCli, nameOf, run, start, startError, stop, UsageError, type Cli, type RunResult } from './cli'
 import { msg, type Msg } from './i18n'
-import { PROVIDERS, type ProviderId, type Reading, type UsageWindow } from './protocol'
+import type { ProviderId, Reading, UsageWindow } from './protocol'
+import { capital, durationLabel, noLimits, numberOf, objectOf, percent, quoted, signedOut, timeOf, unreadable } from './reading'
+import { readFromWeb, type Region } from './web'
 
 const TIMEOUT_MS = 60_000
 
-const signedOut = (id: ProviderId) =>
-  new UsageError('signedOut', msg('error.signedOut', { signIn: PROVIDERS[id].signIn }))
-const noLimits = () => new UsageError('unavailable', msg('error.noLimits'))
-const unreadable = (cmd: string, text: string) =>
-  new UsageError('error', msg('error.unreadable', { cmd, text: text.replace(/\s+/g, ' ').trim().slice(0, 200) || '-' }))
-
 /** What CLIs say when nobody is signed in. */
 const SIGNED_OUT = /not (?:logged|signed) in|log ?in to|sign in|auth login|authentication required|unauthori[sz]ed|invalid or missing api key|HTTP 401/i
-
-/** Rounds to one decimal and keeps the value a percentage. */
-const percent = (n: number) => Math.min(100, Math.max(0, Math.round(n * 10) / 10))
-
-const timeOf = (iso: unknown): number | null => {
-  const at = typeof iso === 'string' ? Date.parse(iso) : NaN
-  return Number.isFinite(at) ? at : null
-}
-
-const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 
 // ---------------------------------------------------------------- parsers (pure, unit-tested)
 
@@ -56,14 +43,16 @@ const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', '
 
 /**
  * Parses Claude Code's reset text, such as "Dec 11, 6:49pm (Asia/Tokyo)" or "6:49pm (Asia/Tokyo)".
- * Returns null when it cannot.
+ * A date in another year comes with that year: "Jan 5, 2027, 5am (Asia/Tokyo)". Returns null when it
+ * cannot.
  */
 export function parseClaudeReset(text: string, now: number = Date.now()): number | null {
-  const m = /^(?:([A-Za-z]{3})[a-z]*\s+(\d{1,2}),?\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:\(([^)]+)\))?$/i.exec(
-    text.trim()
-  )
+  const m =
+    /^(?:([A-Za-z]{3})[a-z]*\s+(\d{1,2})(?:,?\s+(\d{4}))?,?\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:\(([^)]+)\))?$/i.exec(
+      text.trim()
+    )
   if (!m) return null
-  const [, mon, day, hh, mm, ampm, tzRaw] = m
+  const [, mon, day, yyyy, hh, mm, ampm, tzRaw] = m
   const timeZone = tzRaw ?? Intl.DateTimeFormat().resolvedOptions().timeZone
   try {
     new Intl.DateTimeFormat('en-US', { timeZone })
@@ -77,18 +66,19 @@ export function parseClaudeReset(text: string, now: number = Date.now()): number
 
   // Today's date in that zone, used when the text has no date.
   const local = new Date(now + zoneOffset(now, timeZone))
-  let year = local.getUTCFullYear()
-  let month = mon ? MONTHS.indexOf(mon.toLowerCase()) : local.getUTCMonth()
+  let year = yyyy ? Number(yyyy) : local.getUTCFullYear()
+  const month = mon ? MONTHS.indexOf(mon.toLowerCase()) : local.getUTCMonth()
   const date = day ? Number(day) : local.getUTCDate()
   if (month < 0) return null
 
-  const toEpoch = (y: number) => {
-    const guess = Date.UTC(y, month, date, hour, minute)
-    return guess - zoneOffset(guess, timeZone)
+  const toEpoch = (y: number, d = date) => {
+    const wall = Date.UTC(y, month, d, hour, minute)
+    // The offset of the moment itself: around a change of summer time the first guess is an hour off.
+    return wall - zoneOffset(wall - zoneOffset(wall, timeZone), timeZone)
   }
   let at = toEpoch(year)
-  if (!mon && at < now - 60_000) at += 24 * 3600_000 // time only, already passed today → tomorrow
-  if (mon && at < now - 2 * 24 * 3600_000) at = toEpoch(++year) // "Jan 2" seen in late December
+  if (!mon && at < now - 60_000) at = toEpoch(year, date + 1) // time only, already passed today → tomorrow
+  if (mon && !yyyy && at < now - 2 * 24 * 3600_000) at = toEpoch(++year) // "Jan 2" seen in late December
   return at
 }
 
@@ -144,14 +134,6 @@ type CodexLimit = {
   secondary?: CodexWindow
   planType?: string | null
   rateLimitReachedType?: string | null
-}
-
-function durationLabel(mins: number | null | undefined, slot: 'primary' | 'secondary'): Msg {
-  if (!mins) return msg(slot === 'primary' ? 'window.short' : 'window.long')
-  if (mins === 10080) return msg('window.weekly')
-  if (mins % 1440 === 0) return msg('window.days', { n: mins / 1440 })
-  if (mins % 60 === 0) return msg('window.hours', { n: mins / 60 })
-  return msg('window.minutes', { n: mins })
 }
 
 /** Reads the `account/rateLimits/read` result of `codex app-server`. */
@@ -339,9 +321,29 @@ export function parseAmpUsage(text: string, now: number = Date.now()): Reading {
     if (credits) notes.push(msg('note.left', { what: credits[1], left: credits[2] }))
   }
   if (windows.length === 0 && notes.length === 0) {
-    throw SIGNED_OUT.test(plain) ? signedOut('amp') : unreadable('amp', plain)
+    if (SIGNED_OUT.test(plain)) throw signedOut('amp')
+    throw unreadable('amp', plain.replace(/^\s*Signed in as .*$/gim, ''))
   }
   return { plan, windows, notes }
+}
+
+/** Reads `muse usage --json`. */
+export function parseMuseUsage(json: unknown): Reading {
+  const r = objectOf(json)
+  if (r.schemaVersion !== 1 || !('allowance' in r)) throw unreadable('muse', JSON.stringify(json) ?? '')
+  const allowance = objectOf(r.allowance)
+  const windows: UsageWindow[] = []
+  for (const [id, key, label] of [
+    ['5h', 'window', msg('window.hours', { n: 5 })],
+    ['weekly', 'weekly', msg('window.weekly')]
+  ] as const) {
+    const w = objectOf(allowance[key])
+    if (typeof w.usedPercent === 'number') {
+      windows.push({ id, label, usedPercent: percent(w.usedPercent), resetsAt: numberOf(w.resetsAtMs) })
+    }
+  }
+  if (windows.length === 0) throw noLimits()
+  return { plan: typeof allowance.tier === 'string' && allowance.tier ? capital(allowance.tier) : undefined, windows, notes: [] }
 }
 
 // ---------------------------------------------------------------- asking the CLIs
@@ -362,9 +364,11 @@ function lastJson(out: string): unknown {
 
 /** The error for a CLI that printed no usable answer. */
 function failed(id: ProviderId, bin: string, r: RunResult): UsageError {
-  const said = (r.err.trim() || r.out.trim()).replace(/\s+/g, ' ').slice(0, 200)
+  const said = quoted(r.err.trim() || r.out)
   if (SIGNED_OUT.test(said)) return signedOut(id)
-  return new UsageError('error', msg('error.exit', { cmd: nameOf(bin), code: r.code ?? '-', text: said || '-' }))
+  // "Command not found": a stand-in without the tool behind it, such as the `copilot` VS Code installs.
+  if (r.code === 127) return new UsageError('missing', msg('error.missing', { cmd: nameOf(bin) }))
+  return new UsageError('error', msg('error.exit', { cmd: nameOf(bin), code: r.code ?? '-', text: said }))
 }
 
 export async function fetchClaude(bin: string): Promise<Reading> {
@@ -444,7 +448,7 @@ function rpc(
         const message = lastJson(text) as RpcMessage | undefined
         if (message?.id !== step + 1) continue
         if (message.error) {
-          const said = message.error.message ?? '-'
+          const said = quoted(message.error.message ?? '')
           return finish(() =>
             reject(SIGNED_OUT.test(said) ? signedOut(id) : new UsageError('error', msg('error.said', { cmd, text: said })))
           )
@@ -459,7 +463,7 @@ function rpc(
 }
 
 export async function fetchCodex(bin: string): Promise<Reading> {
-  const clientInfo = { name: 'orca-ai-usage-monitor', version: '0.2.0' }
+  const clientInfo = { name: 'orca-ai-usage-monitor', version: '0.3.0' }
   return parseCodexRateLimits(
     await rpc('codex', bin, ['app-server'], 'lines', [
       { method: 'initialize', params: { clientInfo } },
@@ -502,7 +506,12 @@ export async function fetchCopilot(gh: string | null, copilot: () => string | nu
   }
   const bin = copilot()
   if (!bin) throw reason
-  return fetchCopilotFromCli(bin)
+  try {
+    return await fetchCopilotFromCli(bin)
+  } catch (e) {
+    // Nothing behind that command either: what `gh` said is the better reason.
+    throw e instanceof UsageError && e.state === 'missing' ? reason : e
+  }
 }
 
 const grokWithUsage = new Set<string>()
@@ -532,11 +541,36 @@ export async function fetchAmp(bin: string): Promise<Reading> {
   return parseAmpUsage(r.out)
 }
 
+/** Whether `muse --help` lists the `usage` command. */
+export function museHasUsage(help: string): boolean {
+  const plain = help.replace(/\u001b\[[0-9;]*m/g, '')
+  const commands = plain.split(/^Commands:\s*$/m)[1]?.split(/^\S/m)[0]
+  return commands !== undefined && /^\s+usage(?:\s{2,}|\s*$)/m.test(commands)
+}
+
+const museWithUsage = new Set<string>()
+
+export async function fetchMuse(bin: string): Promise<Reading> {
+  // As with Grok: before 1.4.13, Muse takes "usage" for a prompt.
+  if (!museWithUsage.has(bin)) {
+    const help = await run(bin, ['--help'], TIMEOUT_MS)
+    if (help.code !== 0) throw failed('muse', bin, help)
+    if (!museHasUsage(help.out)) throw new UsageError('unavailable', msg('error.noUsageCommand', { cmd: 'muse' }))
+    museWithUsage.add(bin)
+  }
+  const r = await run(bin, ['usage', '--json'], TIMEOUT_MS)
+  const json = r.code === 0 ? lastJson(r.out) : undefined
+  if (json === undefined) throw failed('muse', bin, r)
+  return parseMuseUsage(json)
+}
+
 /** The person's own paths, by CLI; an empty one means "look for it". */
 export type CliPaths = Partial<Record<Cli, string>>
+/** What `readUsage` needs besides the CLIs, for the services that have none. */
+export type WebOptions = { key: () => Promise<string | null>; region: Region }
 
-/** Reads one service from this computer's CLIs. */
-export async function readUsage(id: ProviderId, paths: CliPaths = {}): Promise<Reading> {
+/** Reads one service: from this computer's CLIs, or from its own server. */
+export async function readUsage(id: ProviderId, paths: CliPaths, web: WebOptions): Promise<Reading> {
   const find = (cli: Cli): string => {
     const bin = findCli(cli, paths[cli])
     if (!bin) throw new UsageError('missing', msg('error.missing', { cmd: paths[cli] || cli }))
@@ -555,5 +589,9 @@ export async function readUsage(id: ProviderId, paths: CliPaths = {}): Promise<R
       return fetchGrok(find('grok'))
     case 'amp':
       return fetchAmp(find('amp'))
+    case 'muse':
+      return fetchMuse(find('muse'))
+    default:
+      return readFromWeb(id, web.key, web.region)
   }
 }

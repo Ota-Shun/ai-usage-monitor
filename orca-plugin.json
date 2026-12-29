@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "ai-usage-monitor",
   "name": "AI Usage Monitor",
-  "version": "0.2.0",
-  "description": "Claude・ChatGPT・Gemini・Copilot・Grok・Amp の使用量上限を、ログイン中のものだけ自動で表示します。/ Usage limits of the AI services you are signed in to, in the sidebar and the status bar.",
+  "version": "0.3.0",
+  "description": "Claude・ChatGPT・Gemini・Copilot・Cursor など 15 の AI サービスの使用量上限を、サイドバーとステータスバーに表示します。/ Shows the usage limits of 15 AI services, including Claude, ChatGPT, Gemini, Copilot and Cursor, in the sidebar and the status bar.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -36,22 +36,42 @@
         "default": "auto"
       },
       { "key": "refreshMinutes", "title": "更新間隔 (分) / Refresh interval (minutes)", "type": "integer", "default": 5, "minimum": 1, "maximum": 120 },
+      {
+        "key": "showFetchedAt",
+        "title": "サービスごとの取得時刻を表示 / Show when each service was read",
+        "description": "オフのときは、パネルの一番下に全体の最終更新だけを表示します / When off, only the last update of all services is shown, at the bottom of the panel",
+        "type": "boolean",
+        "default": false
+      },
       { "key": "enableClaude", "title": "Claude を表示 / Show Claude", "type": "boolean", "default": true },
       { "key": "enableCodex", "title": "ChatGPT (Codex) を表示 / Show ChatGPT (Codex)", "type": "boolean", "default": true },
       { "key": "enableGemini", "title": "Gemini (Antigravity) を表示 / Show Gemini (Antigravity)", "type": "boolean", "default": true },
       { "key": "enableCopilot", "title": "Copilot (GitHub) を表示 / Show Copilot (GitHub)", "type": "boolean", "default": true },
       { "key": "enableGrok", "title": "Grok を表示 / Show Grok", "type": "boolean", "default": true },
       { "key": "enableAmp", "title": "Amp を表示 / Show Amp", "type": "boolean", "default": true },
+      { "key": "enableMuse", "title": "Muse を表示 / Show Muse", "type": "boolean", "default": true },
+      { "key": "enableCursor", "title": "Cursor を表示 / Show Cursor", "description": "この PC に保存されているログイン情報を読み、このサービスだけに送ります / Reads the login saved on this computer and sends it only to this service", "type": "boolean", "default": false },
+      { "key": "enableKimi", "title": "Kimi を表示 / Show Kimi", "description": "この PC に保存されているログイン情報を読み、このサービスだけに送ります / Reads the login saved on this computer and sends it only to this service", "type": "boolean", "default": false },
+      { "key": "enableGeminiCli", "title": "Gemini CLI を表示 / Show Gemini CLI", "description": "この PC に保存されているログイン情報を読み、このサービスだけに送ります / Reads the login saved on this computer and sends it only to this service", "type": "boolean", "default": false },
+      { "key": "enableOpencode", "title": "OpenCode Go を表示 / Show OpenCode Go", "description": "パネルの「表示するサービス」で API キーを入れてください / Enter the API key under \"Services\" in the panel", "type": "boolean", "default": false },
+      { "key": "enableMistral", "title": "Mistral Vibe を表示 / Show Mistral Vibe", "description": "パネルの「表示するサービス」で API キーを入れてください / Enter the API key under \"Services\" in the panel", "type": "boolean", "default": false },
+      { "key": "enableZai", "title": "Z.ai (GLM) を表示 / Show Z.ai (GLM)", "description": "パネルの「表示するサービス」で API キーを入れてください / Enter the API key under \"Services\" in the panel", "type": "boolean", "default": false },
+      { "key": "enableMinimax", "title": "MiniMax を表示 / Show MiniMax", "description": "パネルの「表示するサービス」で API キーを入れてください / Enter the API key under \"Services\" in the panel", "type": "boolean", "default": false },
+      { "key": "enableDeepseek", "title": "DeepSeek を表示 / Show DeepSeek", "description": "パネルの「表示するサービス」で API キーを入れてください / Enter the API key under \"Services\" in the panel", "type": "boolean", "default": false },
       { "key": "claudePath", "title": "claude の場所 / Path to claude", "description": "空欄なら自動で探します / Leave empty to find it automatically", "type": "string", "default": "", "placeholder": "claude" },
       { "key": "codexPath", "title": "codex の場所 / Path to codex", "description": "空欄なら自動で探します / Leave empty to find it automatically", "type": "string", "default": "", "placeholder": "codex" },
       { "key": "agyPath", "title": "agy の場所 / Path to agy", "description": "空欄なら自動で探します / Leave empty to find it automatically", "type": "string", "default": "", "placeholder": "agy" },
       { "key": "ghPath", "title": "gh の場所 / Path to gh", "description": "空欄なら自動で探します / Leave empty to find it automatically", "type": "string", "default": "", "placeholder": "gh" },
       { "key": "grokPath", "title": "grok の場所 / Path to grok", "description": "空欄なら自動で探します / Leave empty to find it automatically", "type": "string", "default": "", "placeholder": "grok" },
-      { "key": "ampPath", "title": "amp の場所 / Path to amp", "description": "空欄なら自動で探します / Leave empty to find it automatically", "type": "string", "default": "", "placeholder": "amp" }
+      { "key": "ampPath", "title": "amp の場所 / Path to amp", "description": "空欄なら自動で探します / Leave empty to find it automatically", "type": "string", "default": "", "placeholder": "amp" },
+      { "key": "musePath", "title": "muse の場所 / Path to muse", "description": "空欄なら自動で探します / Leave empty to find it automatically", "type": "string", "default": "", "placeholder": "muse" },
+      { "key": "zaiRegion", "title": "Z.ai のサイト / Z.ai site", "type": "string", "enum": ["global", "cn"], "enumLabels": ["z.ai", "bigmodel.cn"], "default": "global" },
+      { "key": "minimaxRegion", "title": "MiniMax のサイト / MiniMax site", "type": "string", "enum": ["global", "cn"], "enumLabels": ["minimax.io", "minimaxi.com"], "default": "global" }
     ]
   },
   "capabilities": [
     { "kind": "storage:own" },
-    { "kind": "settings:own" }
+    { "kind": "settings:own" },
+    { "kind": "secrets:own" }
   ]
 }

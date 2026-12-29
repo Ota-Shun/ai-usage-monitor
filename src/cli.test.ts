@@ -55,12 +55,13 @@ test('Windows: finds .exe files and the .cmd files npm writes', () => {
   const m = machine(
     'win32',
     home,
-    ['C:\\Program Files\\GitHub CLI\\gh.exe', `${home}\\AppData\\Roaming\\npm\\grok.cmd`, `${home}\\AppData\\Local\\agy\\bin\\agy.exe`],
+    ['C:\\Program Files\\GitHub CLI\\gh.exe', `${home}\\AppData\\Roaming\\npm\\grok.cmd`, `${home}\\AppData\\Local\\agy\\bin\\agy.exe`, `${home}\\AppData\\Local\\Programs\\muse\\muse.cmd`],
     env
   )
   assert.equal(findCli('gh', '', m), 'C:\\Program Files\\GitHub CLI\\gh.exe')
   assert.equal(findCli('grok', '', m), `${home}\\AppData\\Roaming\\npm\\grok.cmd`)
   assert.equal(findCli('agy', '', m), `${home}\\AppData\\Local\\agy\\bin\\agy.exe`)
+  assert.equal(findCli('muse', '', m), `${home}\\AppData\\Local\\Programs\\muse\\muse.cmd`)
   const child = childEnv(`${home}\\AppData\\Roaming\\npm\\grok.cmd`, m)
   assert.equal(child.Path, undefined)
   assert.ok(child.PATH?.startsWith(`${home}\\AppData\\Roaming\\npm;C:\\Program Files\\GitHub CLI;C:\\Windows;`))

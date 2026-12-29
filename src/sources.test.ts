@@ -3,6 +3,7 @@ import { UsageError } from './cli'
 import { tr } from './i18n'
 import type { Reading } from './protocol'
 import {
+  museHasUsage,
   parseAgyUsage,
   parseAmpUsage,
   parseClaudeReset,
@@ -10,7 +11,8 @@ import {
   parseCodexRateLimits,
   parseCopilotQuota,
   parseCopilotUser,
-  parseGrokUsage
+  parseGrokUsage,
+  parseMuseUsage
 } from './sources'
 
 const NOW = Date.UTC(2026, 11, 11, 8, 0) // 2026-12-11 17:00 JST
@@ -82,6 +84,55 @@ test('parses reset text without a date and across the new year', () => {
   assert.equal(parseClaudeReset('9am (Asia/Tokyo)', NOW), Date.UTC(2026, 11, 12, 0, 0))
   assert.equal(parseClaudeReset('Jan 2, 4:59am (Asia/Tokyo)', Date.UTC(2026, 11, 30)), Date.UTC(2027, 0, 1, 19, 59))
   assert.equal(parseClaudeReset('soon', NOW), null)
+})
+
+test('parses reset text that names its year', () => {
+  const december = Date.UTC(2026, 11, 30)
+  assert.equal(parseClaudeReset('Jan 5, 2027, 5am (Asia/Tokyo)', december), Date.UTC(2027, 0, 4, 20))
+  assert.equal(parseClaudeReset('Jan 5, 2027, 4:59am (Asia/Tokyo)', december), Date.UTC(2027, 0, 4, 19, 59))
+  // The year it names is taken as it is, even when the day has just passed.
+  assert.equal(parseClaudeReset('Dec 20, 2026, 5am (Asia/Tokyo)', december), Date.UTC(2026, 11, 19, 20))
+})
+
+test('parses reset text around a change of summer time', () => {
+  // New York goes from 2:00 to 3:00 on March 8, 2026, and back on November 1.
+  const spring = Date.UTC(2026, 2, 8, 4) // March 7, 11pm
+  assert.equal(parseClaudeReset('Mar 8, 4am (America/New_York)', spring), Date.UTC(2026, 2, 8, 8))
+  assert.equal(parseClaudeReset('4am (America/New_York)', spring), Date.UTC(2026, 2, 8, 8))
+  assert.equal(parseClaudeReset('Mar 8, 1am (America/New_York)', spring), Date.UTC(2026, 2, 8, 6))
+  assert.equal(parseClaudeReset('Nov 1, 4am (America/New_York)', Date.UTC(2026, 9, 31)), Date.UTC(2026, 10, 1, 9))
+  assert.equal(parseClaudeReset('1am (Asia/Tokyo)', Date.UTC(2026, 11, 31, 12)), Date.UTC(2026, 11, 31, 16))
+})
+
+test('an unreadable answer is quoted without colours, addresses or endless text', () => {
+  const said = (run: () => unknown): string => {
+    try {
+      run()
+    } catch (e) {
+      if (e instanceof UsageError) return tr('en', e.text)
+    }
+    return 'nothing was thrown'
+  }
+  const amp = said(() => parseAmpUsage('Signed in as Some Name (team)\n\u001b[1mNew format\u001b[0m for me@example.com\n'))
+  assert.equal(amp, 'Could not read the response from amp: New format for ***')
+  assert.ok(said(() => parseAmpUsage('x'.repeat(5000))).length < 300)
+})
+
+test('parses muse usage --json, and knows a version without the command', () => {
+  const r = parseMuseUsage({
+    schemaVersion: 1,
+    allowance: { window: { usedPercent: 12.34, resetsAtMs: 1798186512241 }, weekly: { usedPercent: 40, resetsAtMs: null }, tier: 'pro' }
+  })
+  assert.equal(r.plan, 'Pro')
+  assert.deepEqual(labels(r), [
+    ['5時間枠', 12.3],
+    ['週間枠', 40]
+  ])
+  assert.equal(r.windows[0].resetsAt, 1798186512241)
+  assert.throws(() => parseMuseUsage({ schemaVersion: 1, allowance: null, reason: 'api_key' }), stateOf('unavailable'))
+  assert.throws(() => parseMuseUsage({ schemaVersion: 2 }), stateOf('error'))
+  assert.ok(museHasUsage('Usage: muse [prompt]\n\nCommands:\n  login    Sign in\n  usage    Show your usage\n\nOptions:\n  --help'))
+  assert.ok(!museHasUsage('Usage: muse [prompt]\n\nCommands:\n  login    Shows usage terms\n\nOptions:\n  usage  no'))
 })
 
 test('parses Codex rate limits', () => {

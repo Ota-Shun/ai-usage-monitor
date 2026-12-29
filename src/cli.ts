@@ -7,7 +7,7 @@ import path from 'node:path'
 import { msg, type Msg } from './i18n'
 import type { ServiceState } from './protocol'
 
-export type Cli = 'claude' | 'codex' | 'agy' | 'gh' | 'copilot' | 'grok' | 'amp'
+export type Cli = 'claude' | 'codex' | 'agy' | 'gh' | 'copilot' | 'grok' | 'amp' | 'muse'
 
 /** Why a service has no numbers; `state` decides whether it gets a card. */
 export class UsageError extends Error {
@@ -89,6 +89,7 @@ function commonDirs(m: Machine): string[] {
       ...shared,
       p.join(local, 'agy', 'bin'),
       p.join(local, 'Programs', 'OpenAI', 'Codex', 'bin'),
+      p.join(local, 'Programs', 'muse'),
       p.join(roaming, 'npm'),
       p.join(local, 'pnpm'),
       p.join(local, 'Volta', 'bin'),
@@ -190,16 +191,39 @@ export function childEnv(bin: string, m: Machine = thisMachine): Record<string, 
   if (m.platform === 'win32') for (const k of Object.keys(env)) if (k.toLowerCase() === 'path') delete env[k]
   env.PATH = dirs.join(p.delimiter)
   env.NO_COLOR = '1'
+  // Muse's launcher would otherwise update itself, or open a sign-in, from this background question.
+  Object.assign(env, { MUSE_NO_AUTO_UPDATE: '1', MUSE_LOGIN: '0', MUSE_LAUNCHER_INSTALL: '0' })
   return env
 }
 
 // ---------------------------------------------------------------- running a CLI
 
+/**
+ * The folder CLIs run in: empty and the person's own. Some read settings from the folder they start in,
+ * and cmd.exe looks for programs there first, so a shared one like /tmp would let others interfere.
+ */
+function workDir(): string {
+  const home = os.homedir()
+  const [set, usual] =
+    process.platform === 'win32'
+      ? [process.env.LOCALAPPDATA, path.join(home, 'AppData', 'Local')]
+      : process.platform === 'darwin'
+        ? [undefined, path.join(home, 'Library', 'Caches')]
+        : [process.env.XDG_CACHE_HOME, path.join(home, '.cache')]
+  const dir = path.join(set && path.isAbsolute(set) ? set : usual, 'orca-ai-usage-monitor')
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    return dir
+  } catch {
+    return home
+  }
+}
+
 const isShim = (bin: string) => process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin)
 
 /** Starts `bin`. `args` must be constants of this plugin: a `.cmd` is run through cmd.exe. */
 export function start(bin: string, args: string[], stdin: 'ignore' | 'pipe'): ChildProcess {
-  const options = { cwd: os.tmpdir(), env: childEnv(bin), windowsHide: true }
+  const options = { cwd: workDir(), env: childEnv(bin), windowsHide: true }
   if (!isShim(bin)) return spawn(bin, args, { ...options, stdio: [stdin, 'pipe', 'pipe'] })
   // Node refuses to start .cmd files itself, and npm installs CLIs as .cmd files on Windows.
   return spawn(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', `""${bin}" ${args.join(' ')}"`], {
@@ -212,7 +236,8 @@ export function start(bin: string, args: string[], stdin: 'ignore' | 'pipe'): Ch
 /** Stops `child`; behind a `.cmd` the real program is a grandchild, so the whole tree goes. */
 export function stop(bin: string, child: ChildProcess): void {
   if (isShim(bin) && child.pid !== undefined && child.exitCode === null) {
-    spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' }).on('error', () =>
+    const taskkill = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe')
+    spawn(taskkill, ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' }).on('error', () =>
       child.kill()
     )
   } else child.kill()

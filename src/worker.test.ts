@@ -3,7 +3,7 @@ import { assert, mockHost, mountWorker, test, type MockHost } from 'orca/testing
 import { UsageError } from './cli'
 import { msg, tr } from './i18n'
 import { PROVIDER_IDS, PROVIDERS, type ProviderId, type Reading, type UsageSnapshot } from './protocol'
-import { deactivate, start, statusText, statusTooltip, type Fetchers } from './worker'
+import { deactivate, isDue, start, statusText, statusTooltip, type Fetchers } from './worker'
 
 const ok = (used: number) => async (): Promise<Reading> => ({
   windows: [{ id: 'w', label: msg('window.hours', { n: 5 }), usedPercent: used, resetsAt: null }],
@@ -19,8 +19,20 @@ const only = (some: Partial<Fetchers>): Fetchers => ({
   ...some
 })
 
-const mountWith = (fetchers: Fetchers, host?: MockHost) =>
-  mountWorker({ default: (orca: OrcaWorkerApi) => start(orca, fetchers), deactivate }, { host: host ?? mockHost() })
+/** With `tickMs`, the worker refreshes by itself, as it does in Orca. */
+const mountWith = (fetchers: Fetchers, host?: MockHost, tickMs?: number) =>
+  mountWorker(
+    {
+      default: (orca: OrcaWorkerApi) => {
+        // The worker hears this as it hears the person changing a setting.
+        changeSetting = (key, value) => orca.settings.set(key, value)
+        start(orca, { fetchers, tickMs })
+      },
+      deactivate
+    },
+    { host: host ?? mockHost() }
+  )
+let changeSetting: (key: string, value: string | boolean) => Promise<void>
 
 const ids = (s: UsageSnapshot) => s.providers.map((p) => p.id)
 const stateOf = (s: UsageSnapshot, id: ProviderId) => s.services.find((v) => v.id === id)?.state
@@ -43,16 +55,18 @@ test('shows the services that are signed in, and lists the others with the reaso
     assert.deepEqual(ids(s), ['claude', 'codex', 'copilot'])
     assert.equal(s.providers[1].error, 'network down')
     assert.deepEqual(
-      s.services.map((v) => [v.id, v.state]),
+      s.services.filter((v) => v.shown).map((v) => [v.id, v.state]),
       [
         ['claude', 'ok'],
         ['codex', 'error'],
         ['gemini', 'signedOut'],
         ['copilot', 'ok'],
         ['grok', 'missing'],
-        ['amp', 'unavailable']
+        ['amp', 'unavailable'],
+        ['muse', 'missing']
       ]
     )
+    assert.deepEqual(s.services.map((v) => v.id), [...PROVIDER_IDS])
     assert.equal(statusText(s, 'en'), 'Claude 28% · GPT ! · Copilot 12%')
     assert.equal(s.refreshing, false)
     assert.equal(worker.posts.at(-1)?.event, 'usage.changed')
@@ -116,7 +130,8 @@ test('hiding a service stops asking it, and showing it asks at once', async () =
   const worker = await mountWith(counted, host)
   try {
     await worker.request('usage.refresh')
-    assert.deepEqual(asked, ['claude', 'codex', 'gemini', 'copilot', 'grok'])
+    // Those without a CLI to ask wait until the person switches them on.
+    assert.deepEqual(asked, ['claude', 'codex', 'gemini', 'copilot', 'grok', 'muse'])
 
     const hidden = await worker.request('usage.show', { id: 'codex', shown: false })
     assert.ok(!ids(hidden).includes('codex'))
@@ -193,19 +208,268 @@ test('the status bar text and tooltip stay within what Orca accepts', async () =
     })),
     notes: []
   })
-  const host = mockHost()
+  const everything = Object.fromEntries(PROVIDER_IDS.map((id) => [PROVIDERS[id].setting, true]))
+  const host = mockHost({ settings: everything })
   const worker = await mountWith(Object.fromEntries(PROVIDER_IDS.map((id) => [id, many])) as Fetchers, host)
   try {
     const s = await worker.request('usage.refresh')
     for (const lang of ['ja', 'en'] as const) {
-      assert.equal(statusText(s, lang), 'Claude 100% GPT 100% Gemini 100% Copilot 100% Grok 100% Amp 100%')
+      assert.equal(statusText(s, lang), 'Claude 100% GPT 100% Gemini 100% Copilot 100% Grok 100% +10')
       const tooltip = statusTooltip(s, lang)
       assert.ok(tooltip.length <= 256, String(tooltip.length))
-      for (const id of PROVIDER_IDS) assert.ok(tooltip.includes(`${PROVIDERS[id].name}: 100%`))
-      assert.ok(tooltip.endsWith(tr(lang, msg('clickToRefresh'))))
+      const lines = tooltip.split('\n')
+      assert.equal(lines.at(-1), tr(lang, msg('clickToRefresh')))
+      assert.equal(lines.at(-2), `+${PROVIDER_IDS.length - (lines.length - 2)}`)
+      for (const line of lines.slice(0, -2)) assert.match(line, /: 100% /)
     }
+    // The ones closest to their limit stay, in the usual order.
+    s.providers.forEach((p, i) => (p.windows = [{ ...p.windows[0], usedPercent: 10 + i }]))
+    assert.equal(statusText(s, 'en'), 'OpenCode 20% Mistral 21% Z.ai 22% MiniMax 23% DeepSeek 24% +10')
     assert.deepEqual(worker.refusals, [])
     assert.deepEqual(worker.logs.filter((l) => l.includes('failed')), [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('restarting Orca refreshes at once, unless the numbers are from just now', async () => {
+  const stored = (age: number) => ({
+    updatedAt: Date.now() - age,
+    providers: [],
+    services: PROVIDER_IDS.map((id) => ({ id, shown: true, state: 'missing' }))
+  })
+  for (const [age, expected] of [
+    [2 * 60_000, 1],
+    [10_000, 0]
+  ]) {
+    let asked = 0
+    const claude = () => {
+      asked++
+      return ok(9)()
+    }
+    const host = mockHost({ storage: { snapshot: stored(age) } })
+    const worker = await mountWith(only({ claude }), host, 10)
+    try {
+      await settle()
+      await settle()
+      // Several ticks have passed: none of them asks again before the interval is over.
+      assert.equal(asked, expected, `${age} ms old`)
+    } finally {
+      await worker.deactivate()
+    }
+  }
+})
+
+test('a refresh is due by the clock', () => {
+  const now = Date.UTC(2026, 11, 30)
+  assert.equal(isDue(null, 5, now), true)
+  assert.equal(isDue(now - 4 * 60_000, 5, now), false)
+  assert.equal(isDue(now - 5 * 60_000, 5, now), true)
+  assert.equal(isDue(now + 60_000, 5, now), true)
+})
+
+test('the worker refreshes by itself when the numbers get old', async () => {
+  let asked = 0
+  const claude = () => {
+    asked++
+    return ok(9)()
+  }
+  const host = mockHost()
+  const worker = await mountWith(only({ claude }), host, 5)
+  const now = Date.now
+  try {
+    await settle()
+    assert.equal(asked, 1)
+    // Five minutes later, or after a sleep of any length.
+    Date.now = () => now() + 5 * 60_000
+    await settle()
+    assert.equal(asked, 2)
+  } finally {
+    Date.now = now
+    await worker.deactivate()
+  }
+})
+
+test('tells the panel whether to show when each service was read', async () => {
+  for (const [settings, expected] of [
+    [{}, false],
+    [{ showFetchedAt: true }, true]
+  ] as const) {
+    const worker = await mountWith(only({ claude: ok(1) }), mockHost({ settings }))
+    try {
+      assert.equal((await worker.request('usage.refresh')).showFetched, expected)
+    } finally {
+      await worker.deactivate()
+    }
+  }
+})
+
+test('keeps an API key in the encrypted store only, and removes it again', async () => {
+  const KEY = 'secret-key-123'
+  const host = mockHost({ settings: { enableDeepseek: true } })
+  const deepseek = async () => {
+    if (!host.data().secrets['key.deepseek']) throw new UsageError('needsKey', msg('error.needsKey'))
+    return { windows: [], notes: [msg('note.balance', { left: '4.50', currency: 'USD' })] }
+  }
+  const worker = await mountWith(only({ deepseek }), host)
+  try {
+    const before = await worker.request('usage.refresh')
+    assert.equal(stateOf(before, 'deepseek'), 'needsKey')
+    assert.deepEqual(ids(before), [])
+
+    await worker.request('usage.key', { id: 'deepseek', key: ` ${KEY} ` })
+    await settle()
+    const s = await worker.request('usage.get', {})
+    assert.deepEqual(ids(s), ['deepseek'])
+    // A balance is no percentage: the tooltip tells it, the status bar text does not.
+    assert.equal(statusText(s, 'en'), 'AI Usage')
+    assert.match(statusTooltip(s, 'en'), /Balance: 4\.50 USD/)
+    assert.deepEqual(host.data().secrets, { 'key.deepseek': KEY })
+    const seen = JSON.stringify([worker.posts, worker.logs, host.data().storage, host.data().settings, host.callsOf('statusBar.update')])
+    assert.ok(!seen.includes(KEY))
+
+    // It can be removed while the service is hidden, without asking the service once more.
+    const hidden = await worker.request('usage.show', { id: 'deepseek', shown: false })
+    assert.equal(hidden.services.find((v) => v.id === 'deepseek')?.hasKey, true)
+    const removed = await worker.request('usage.key', { id: 'deepseek', key: null })
+    assert.equal(removed.services.find((v) => v.id === 'deepseek')?.hasKey, undefined)
+    assert.deepEqual(host.data().secrets, {})
+    await worker.request('usage.show', { id: 'deepseek', shown: true })
+    await settle()
+    assert.equal(stateOf(await worker.request('usage.get', {}), 'deepseek'), 'needsKey')
+
+    for (const [id, key] of [
+      ['claude', KEY],
+      ['deepseek', 'two words'],
+      ['deepseek', '']
+    ] as const) {
+      await assert.rejects(worker.request('usage.key', { id, key }))
+    }
+    assert.deepEqual(host.data().secrets, {})
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('each site of a service has its own key, and forgets the numbers of the other', async () => {
+  const host = mockHost({ settings: { enableZai: true }, secrets: { 'key.zai': 'global-key-123' } })
+  const asked: string[] = []
+  const zai = async () => {
+    asked.push(String(host.data().settings.zaiRegion ?? 'global'))
+    if (host.data().settings.zaiRegion === 'cn') throw new UsageError('needsKey', msg('error.needsKey'))
+    return ok(50)()
+  }
+  const worker = await mountWith(only({ zai }), host)
+  try {
+    const before = await worker.request('usage.refresh')
+    assert.deepEqual(ids(before), ['zai'])
+    assert.equal(before.services.find((v) => v.id === 'zai')?.hasKey, true)
+    await changeSetting('zaiRegion', 'cn')
+    await settle()
+    const after = await worker.request('usage.get', {})
+    assert.deepEqual(ids(after), [])
+    assert.equal(after.services.find((v) => v.id === 'zai')?.hasKey, undefined)
+    assert.deepEqual(asked, ['global', 'cn'])
+    await worker.request('usage.key', { id: 'zai', key: 'china-key-123' })
+    assert.deepEqual(host.data().secrets, { 'key.zai': 'global-key-123', 'key.zai.cn': 'china-key-123' })
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('asking for all again while all are being asked joins in', async () => {
+  let quick = 0
+  let release = () => {}
+  const held = new Promise<void>((resolve) => (release = resolve))
+  const worker = await mountWith(
+    only({
+      claude: () => held.then(ok(5)),
+      copilot: () => {
+        quick++
+        return ok(3)()
+      }
+    }),
+    mockHost(),
+    5
+  )
+  try {
+    await settle()
+    const again = [worker.request('usage.refresh'), worker.request('usage.refresh')]
+    await settle()
+    release()
+    await Promise.all(again)
+    assert.equal(quick, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a slow service does not hold up a change of its path or of another service', async () => {
+  let release = () => {}
+  const held = new Promise<void>((resolve) => (release = resolve))
+  let asked = 0
+  const claude = () => {
+    asked++
+    return asked === 1 ? held.then(ok(5)) : ok(6)()
+  }
+  const worker = await mountWith(only({ claude, copilot: ok(3) }), mockHost({ settings: { enableCopilot: false } }))
+  try {
+    const first = worker.request('usage.refresh')
+    await settle()
+    await changeSetting('claudePath', 'C:/other/claude.exe')
+    // Answers although Claude's first question is still on its way.
+    await worker.request('usage.show', { id: 'copilot', shown: true })
+    await settle()
+    assert.deepEqual(ids(await worker.request('usage.get', {})), ['copilot'])
+    release()
+    await first
+    await settle()
+    const s = await worker.request('usage.get', {})
+    assert.equal(asked, 2)
+    assert.equal(s.providers.find((p) => p.id === 'claude')?.windows[0].usedPercent, 6)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a failure keeps the last balance, and never looks like room to spare', async () => {
+  const host = mockHost({ settings: { enableDeepseek: true } })
+  const tone = () => (host.callsOf('statusBar.update').at(-1) as { tone: string }).tone
+  const balance = msg('note.balance', { left: '4.50', currency: 'USD' })
+  let answer: () => Promise<Reading> = failing('error')
+  const worker = await mountWith(only({ deepseek: () => answer() }), host)
+  try {
+    await worker.request('usage.refresh')
+    assert.equal(tone(), 'warning')
+    answer = async () => ({ windows: [], notes: [balance] })
+    await worker.request('usage.refresh')
+    assert.equal(tone(), 'neutral')
+    answer = failing('error')
+    await worker.request('usage.refresh')
+    const s = await worker.request('usage.refresh')
+    assert.equal(s.providers[0].status, 'error')
+    assert.deepEqual(s.providers[0].notes, [balance, msg('note.stale')])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('the answer to an old key never shows once the key has changed', async () => {
+  let release = () => {}
+  const held = new Promise<void>((resolve) => (release = resolve))
+  const host = mockHost({ settings: { enableZai: true }, secrets: { 'key.zai': 'first-key-123' } })
+  const zai = () => (host.data().secrets['key.zai'] === 'first-key-123' ? held.then(ok(77)) : failing('needsKey')())
+  const worker = await mountWith(only({ zai }), host)
+  try {
+    const first = worker.request('usage.refresh')
+    await settle()
+    const after = await worker.request('usage.key', { id: 'zai', key: null })
+    assert.equal(after.services.find((v) => v.id === 'zai')?.hasKey, undefined)
+    release()
+    await first
+    await settle()
+    assert.equal(stateOf(await worker.request('usage.get', {}), 'zai'), 'needsKey')
+    assert.ok(!JSON.stringify([worker.posts, host.data().storage]).includes('"usedPercent":77'))
   } finally {
     await worker.deactivate()
   }

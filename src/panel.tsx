@@ -2,6 +2,7 @@
 import {
   atom,
   Badge,
+  Button,
   Callout,
   Card,
   Code,
@@ -11,6 +12,7 @@ import {
   env,
   Heading,
   IconButton,
+  Input,
   plugin,
   Progress,
   read,
@@ -22,13 +24,27 @@ import {
   Stack,
   Switch,
   Text,
+  update,
   type PanelContext
 } from 'orca'
 import { msg, pickLang, tr, type MessageKey, type Msg } from './i18n'
-import { PROVIDERS, type ProviderId, type ProviderUsage, type ServiceInfo, type UsageSnapshot, type UsageWindow } from './protocol'
+import {
+  ACCESS_KINDS,
+  isKey,
+  PROVIDERS,
+  type ProviderId,
+  type ProviderUsage,
+  type ServiceInfo,
+  type UsageSnapshot,
+  type UsageWindow
+} from './protocol'
 
 const snapshot = atom<UsageSnapshot | null>(null)
-const failure = atom<string | null>(null)
+const failure = atom<{ title: MessageKey; text: string } | null>(null)
+/** Services whose key is being saved or removed. */
+const savingKeys = atom<readonly ProviderId[]>([])
+/** API keys being typed. They leave this list when saved, and the worker never sends one back. */
+const typedKeys = atom<Partial<Record<ProviderId, string>>>({})
 const lang = derived(() => pickLang(read(snapshot)?.language, env.locale))
 
 const t = (key: MessageKey, values?: Record<string, string | number>) => tr(read(lang), msg(key, values))
@@ -40,21 +56,38 @@ function badgeTone(percent: number): 'success' | 'warning' | 'danger' {
   return 'success'
 }
 
-/** Shows what the worker answers, or why it did not. */
-async function show(answer: Promise<UsageSnapshot>): Promise<void> {
+/** Shows what the worker answers, or why it did not; tells which. */
+async function show(answer: Promise<UsageSnapshot>, title: MessageKey = 'workerFailed'): Promise<boolean> {
   try {
     set(snapshot, await answer)
     set(failure, null)
+    return true
   } catch (e) {
-    set(failure, e instanceof Error ? e.message : String(e))
+    set(failure, { title, text: e instanceof Error ? e.message : String(e) })
+    return false
   }
 }
 
 const refresh = () => show(plugin.request('usage.refresh', undefined, { timeoutMs: 120_000 }))
 const showService = (id: ProviderId, shown: boolean) => show(plugin.request('usage.show', { id, shown }))
+const typeKey = (id: ProviderId, text: string) => update(typedKeys, (all) => ({ ...all, [id]: text }))
+
+async function saveKey(id: ProviderId, key: string | null): Promise<void> {
+  if ((key !== null && !isKey(key)) || read(savingKeys).includes(id)) return
+  update(savingKeys, (all) => [...all, id])
+  // After a failure the text stays, to try again.
+  if (await show(plugin.request('usage.key', { id, key }), 'key.failed')) typeKey(id, '')
+  update(savingKeys, (all) => all.filter((other) => other !== id))
+}
 
 export function setup(ctx: PanelContext): void {
-  ctx.subscriptions.push(plugin.on('usage.changed', (s) => set(snapshot, s)))
+  ctx.subscriptions.push(
+    plugin.on('usage.changed', (s) => {
+      set(snapshot, s)
+      // The worker is there after all.
+      if (read(failure)?.title === 'workerFailed') set(failure, null)
+    })
+  )
   void show(plugin.request('usage.get', { locale: env.locale }, { timeoutMs: 120_000 }))
 }
 
@@ -79,7 +112,9 @@ function WindowRow({ w }: { w: UsageWindow }) {
   )
 }
 
-function ProviderCard({ p }: { p: ProviderUsage }) {
+function ProviderCard({ p, showFetched }: { p: ProviderUsage; showFetched: boolean }) {
+  // Everything is read together, so only numbers left from an earlier refresh need their own time.
+  const old = p.status === 'error' && p.windows.length + p.notes.length > 0
   const groups = [...new Set(p.windows.map((w) => w.group ?? ''))]
   return (
     <Card title={p.name} description={[p.source, p.plan ? say(p.plan) : ''].filter(Boolean).join(' · ')}>
@@ -108,31 +143,74 @@ function ProviderCard({ p }: { p: ProviderUsage }) {
             {say(n)}
           </Text>
         ))}
-        <Text muted size="xs">
-          {t('fetched')} <RelativeTime at={p.fetchedAt} format="short" />
-        </Text>
+        {showFetched || old ? (
+          <Text muted size="xs">
+            {t('fetched')} <RelativeTime at={p.fetchedAt} format="short" />
+          </Text>
+        ) : null}
       </Stack>
     </Card>
   )
 }
 
+function KeyEntry({ s }: { s: ServiceInfo }) {
+  const { name, signIn } = PROVIDERS[s.id]
+  const typed = read(typedKeys)[s.id] ?? ''
+  const saving = read(savingKeys).includes(s.id)
+  if (s.hasKey) {
+    return (
+      <Row justify="end">
+        <Button size="sm" variant="ghost" disabled={saving} onPress={() => saveKey(s.id, null)}>
+          {t('key.remove')}
+        </Button>
+      </Row>
+    )
+  }
+  if (!s.shown) return null
+  return (
+    <Stack gap="xs">
+      <Input
+        type="password"
+        label={t('key.label', { name })}
+        labelHidden
+        placeholder={t('key.placeholder')}
+        value={typed}
+        disabled={saving}
+        invalid={typed !== '' && !isKey(typed)}
+        onChange={(text) => typeKey(s.id, text)}
+        onSubmit={(text) => saveKey(s.id, text)}
+      />
+      <Row justify="between">
+        <Text muted size="xs">
+          {t('key.from')} <Code>{signIn}</Code>
+        </Text>
+        <Button size="sm" disabled={saving || !isKey(typed)} onPress={() => saveKey(s.id, typed)}>
+          {t('key.save')}
+        </Button>
+      </Row>
+    </Stack>
+  )
+}
+
 function ServiceRow({ s }: { s: ServiceInfo }) {
-  const { name, source, signIn } = PROVIDERS[s.id]
+  const { name, source, signIn, access } = PROVIDERS[s.id]
+  const state = !s.shown ? 'hidden' : access === 'key' && s.state === 'ok' ? 'keySet' : s.state
   return (
     <Stack gap="xs">
       <Row justify="between">
         <Switch label={`${name} (${source})`} checked={s.shown} onChange={(on) => showService(s.id, on)} />
         <Text muted size="xs">
-          {t(s.shown ? `state.${s.state}` : 'state.hidden')}
+          {t(`state.${state}`)}
         </Text>
       </Row>
-      {s.shown && s.state === 'signedOut' ? (
+      {s.shown && s.state === 'signedOut' && access === 'cli' ? (
         <Text muted size="xs">
           {t('services.signIn')} <Code>{signIn}</Code>
         </Text>
-      ) : s.shown && s.state === 'unavailable' && s.detail ? (
+      ) : s.shown && (s.state === 'signedOut' || s.state === 'unavailable') && s.detail ? (
         <Text muted size="xs">{say(s.detail)}</Text>
       ) : null}
+      {access === 'key' ? <KeyEntry s={s} /> : null}
     </Stack>
   )
 }
@@ -140,12 +218,21 @@ function ServiceRow({ s }: { s: ServiceInfo }) {
 function Services({ s }: { s: UsageSnapshot }) {
   return (
     <Collapsible title={t('services.title')} defaultOpen={false}>
-      <Stack gap="sm">
-        <Text muted size="xs">
-          {t('services.text')}
-        </Text>
-        {s.services.map((v) => (
-          <ServiceRow key={v.id} s={v} />
+      <Stack gap="md">
+        {ACCESS_KINDS.map((access) => (
+          <Stack key={access} gap="sm">
+            <Text size="sm" weight="semibold">
+              {t(`services.${access}`)}
+            </Text>
+            <Text muted size="xs">
+              {t(`services.${access}Text`)}
+            </Text>
+            {s.services
+              .filter((v) => PROVIDERS[v.id].access === access)
+              .map((v) => (
+                <ServiceRow key={v.id} s={v} />
+              ))}
+          </Stack>
         ))}
       </Stack>
     </Collapsible>
@@ -167,8 +254,8 @@ export default function Panel() {
         )}
       </Row>
       {error ? (
-        <Callout tone="danger" title={t('workerFailed')}>
-          <Text size="xs">{error}</Text>
+        <Callout tone="danger" title={t(error.title)}>
+          <Text size="xs">{error.text}</Text>
         </Callout>
       ) : null}
       {waiting ? (
@@ -178,7 +265,7 @@ export default function Panel() {
       ) : s.providers.length === 0 ? (
         <EmptyState icon="gauge" title={t('emptyTitle')} description={t('emptyText')} />
       ) : (
-        s.providers.map((p) => <ProviderCard key={p.id} p={p} />)
+        s.providers.map((p) => <ProviderCard key={p.id} p={p} showFetched={s.showFetched} />)
       )}
       {s ? <Services s={s} /> : null}
       {s?.updatedAt ? (
