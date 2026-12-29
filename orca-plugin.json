@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "ai-usage-monitor",
   "name": "AI Usage Monitor",
-  "version": "0.3.0",
-  "description": "Claude・ChatGPT・Gemini・Copilot・Cursor など 15 の AI サービスの使用量上限を、サイドバーとステータスバーに表示します。/ Shows the usage limits of 15 AI services, including Claude, ChatGPT, Gemini, Copilot and Cursor, in the sidebar and the status bar.",
+  "version": "0.4.0",
+  "description": "Claude・ChatGPT・Gemini・Copilot・Cursor など 15 の AI サービスの使用量上限をサイドバーに表示し、リセット前に上限に達しそうなときはステータスバーで知らせます。/ Shows the usage limits of 15 AI services, including Claude, ChatGPT, Gemini, Copilot and Cursor, in the sidebar, and warns you in the status bar when a limit is likely to run out before it resets.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -36,6 +36,22 @@
         "default": "auto"
       },
       { "key": "refreshMinutes", "title": "更新間隔 (分) / Refresh interval (minutes)", "type": "integer", "default": 5, "minimum": 1, "maximum": 120 },
+      {
+        "key": "statusBar",
+        "title": "ステータスバーの表示 / Status bar item",
+        "description": "既定では、今のペースだとリセット前に上限に達するとき、または達したときだけ表示します / By default it appears only when a limit has been reached, or will be before it resets at the current pace",
+        "type": "string",
+        "enum": ["warning", "always", "never"],
+        "enumLabels": ["上限に達しそうなときだけ / Only as a warning", "常に表示 / Always", "表示しない / Never"],
+        "default": "warning"
+      },
+      {
+        "key": "showSource",
+        "title": "取得元とプランを表示 / Show the source and plan",
+        "description": "カードのサービス名の下に「Codex · Plus」のように表示します / Shown below the service name on each card, as in \"Codex · Plus\"",
+        "type": "boolean",
+        "default": true
+      },
       {
         "key": "showFetchedAt",
         "title": "サービスごとの取得時刻を表示 / Show when each service was read",

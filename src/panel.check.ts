@@ -30,17 +30,17 @@ const providers: ProviderUsage[] = [
   card('claude', {
     plan: msg('plan.subscription'),
     windows: [
-      { id: 's', label: msg('window.session'), usedPercent: 28, resetsAt: now + 2 * HOUR },
-      { id: 'w', label: msg('window.weeklyAll'), usedPercent: 34, resetsAt: now + 80 * HOUR },
-      { id: 'f', label: msg('window.weeklyModel', { model: 'Fable' }), usedPercent: 91, resetsAt: now + 80 * HOUR }
+      { id: 's', label: msg('window.session'), usedPercent: 28, startsAt: now - 3 * HOUR, resetsAt: now + 2 * HOUR },
+      { id: 'w', label: msg('window.weeklyAll'), usedPercent: 34, startsAt: now - 88 * HOUR, resetsAt: now + 80 * HOUR },
+      { id: 'f', label: msg('window.weeklyModel', { model: 'Fable' }), usedPercent: 91, startsAt: now - 88 * HOUR, resetsAt: now + 80 * HOUR }
     ]
   }),
   card('codex', {
     plan: 'Plus',
     notes: [msg('note.resetCredits', { n: 2 })],
     windows: [
-      { id: 'p', label: msg('window.hours', { n: 5 }), usedPercent: 25, resetsAt: now + 2 * HOUR },
-      { id: 'q', label: msg('window.weekly'), usedPercent: 72, resetsAt: now + 130 * HOUR }
+      { id: 'p', label: msg('window.hours', { n: 5 }), usedPercent: 75, startsAt: now - 3 * HOUR, resetsAt: now + 2 * HOUR },
+      { id: 'q', label: msg('window.weekly'), usedPercent: 72, startsAt: now - 38 * HOUR, resetsAt: now + 130 * HOUR }
     ]
   }),
   card('copilot', {
@@ -79,13 +79,13 @@ const services: ServiceInfo[] = PROVIDER_IDS.map((id) => ({
   state: states[id] ?? (PROVIDERS[id].access === 'key' ? 'needsKey' : 'missing')
 }))
 
-const snapshot: UsageSnapshot = { updatedAt: now, refreshing: false, showFetched: false, language: 'auto', providers, services }
+const snapshot: UsageSnapshot = { updatedAt: now, refreshing: false, showFetched: false, showSource: true, language: 'auto', providers, services }
 /** The services that start switched off, switched on. */
 const all = Object.fromEntries(PROVIDER_IDS.map((id) => [PROVIDERS[id].setting, true]))
 
 export default defineCheck({
   japanese: { storage: { snapshot }, secrets: { 'key.deepseek': 'example-key' }, settings: { ...all, language: 'ja' } },
-  english: { storage: { snapshot }, secrets: { 'key.deepseek': 'example-key' }, settings: { ...all, language: 'en', showFetchedAt: true } },
+  english: { storage: { snapshot }, secrets: { 'key.deepseek': 'example-key' }, settings: { ...all, language: 'en', showFetchedAt: true, showSource: false } },
   nothingSignedIn: {
     storage: { snapshot: { ...snapshot, providers: [], services: services.map((s) => ({ ...s, state: 'signedOut' })) } },
     settings: { language: 'en', enableAmp: false }

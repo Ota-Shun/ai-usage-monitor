@@ -1,7 +1,7 @@
 // Small helpers for turning a service's answer into a Reading. No I/O here.
 import { UsageError } from './cli'
 import { msg, type Msg } from './i18n'
-import { PROVIDERS, type ProviderId } from './protocol'
+import { PROVIDERS, type ProviderId, type UsageWindow } from './protocol'
 
 export const signedOut = (id: ProviderId) =>
   new UsageError('signedOut', msg('error.signedOut', { signIn: PROVIDERS[id].signIn }))
@@ -29,6 +29,21 @@ export const timeOf = (iso: unknown): number | null => {
 export const numberOf = (v: unknown): number | null => {
   const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN
   return Number.isFinite(n) ? n : null
+}
+
+/** How long a window is: minutes, or a calendar month. */
+export type Length = number | 'month' | null | undefined
+
+/** The two ends of a window that refills at `resetsAt`. */
+export function period(resetsAt: number | null, length: Length): Pick<UsageWindow, 'startsAt' | 'resetsAt'> {
+  if (resetsAt === null || !length) return { startsAt: null, resetsAt }
+  if (length !== 'month') return { startsAt: resetsAt - length * 60_000, resetsAt }
+  const d = new Date(resetsAt)
+  const day = d.getUTCDate()
+  // Day 0 is the last day of the month before, which may be a shorter one.
+  d.setUTCDate(0)
+  d.setUTCDate(Math.min(day, d.getUTCDate()))
+  return { startsAt: d.getTime(), resetsAt }
 }
 
 export type Json = Record<string, unknown>

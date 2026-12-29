@@ -8,6 +8,7 @@ const snap = (over: Partial<UsageSnapshot> = {}): UsageSnapshot => ({
   updatedAt: Date.now(),
   refreshing: false,
   showFetched: false,
+  showSource: true,
   language: 'auto',
   services: PROVIDER_IDS.map((id) => ({ id, shown: id !== 'grok', state: states[id] ?? 'missing' })),
   providers: [
@@ -57,6 +58,32 @@ test('shows each service and refreshes on press', async () => {
   await view.unmount()
 })
 
+test('says where each limit is heading, but not from old numbers', async () => {
+  const HOUR = 3600_000
+  const now = Date.now()
+  const { providers } = snap()
+  const label = msg('window.session')
+  const windows = [
+    { id: 'fast', label, usedPercent: 50, startsAt: now - HOUR, resetsAt: now + 4 * HOUR },
+    { id: 'slow', label, usedPercent: 20, startsAt: now - 2 * HOUR, resetsAt: now + 3 * HOUR },
+    // Red, but it lasts: only then the panel says so.
+    { id: 'red', label, usedPercent: 90, startsAt: now - 4.75 * HOUR, resetsAt: now + 0.25 * HOUR }
+  ]
+  for (const [status, expected] of [
+    ['ok', 1],
+    ['error', 0]
+  ] as const) {
+    const host = mockHost({ requests: { 'usage.get': () => snap({ providers: [{ ...providers[0], status, windows }] }) } })
+    const view = await mount(panel, { host, locale: 'ja' })
+    assert.equal(view.findAll({ text: /このペースだと .+ ごろ上限に達します/ }).length, expected)
+    assert.equal(view.findAll({ text: /約 95% 使用/ }).length, expected)
+    assert.equal(view.findAll({ text: /約 \d+% 使用/ }).length, expected)
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.warnings, [])
+    await view.unmount()
+  }
+})
+
 test('lists every service with a switch and how to sign in', async () => {
   const asked: unknown[] = []
   const host = mockHost({
@@ -103,6 +130,25 @@ test('says when a service was read only if asked to, or when its numbers are old
   assert.equal(await fetched({ showFetched: true }), 2)
   // Numbers left from an earlier refresh.
   assert.equal(await fetched({ providers: [{ ...providers[0], status: 'error' }, providers[1]] }), 1)
+})
+
+test('names the source and the plan of a service, unless told not to', async () => {
+  for (const showSource of [true, false]) {
+    const host = mockHost({ requests: { 'usage.get': () => snap({ showSource }) } })
+    const view = await mount(panel, { host, locale: 'ja' })
+    const cards = view.findAll({ type: 'Card' }).map(({ props }) => [props.title, props.description])
+    const names = view.findAll({ type: 'Heading' }).map((h) => h.text)
+    if (showSource) {
+      assert.deepEqual(cards, [['Claude', 'Claude Code · サブスクリプション'], ['ChatGPT', 'Codex']])
+      assert.deepEqual(names, ['AI 使用量'])
+    } else {
+      assert.deepEqual(cards, [[undefined, undefined], [undefined, undefined]])
+      assert.deepEqual(names, ['AI 使用量', 'Claude', 'ChatGPT'])
+    }
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.warnings, [])
+    await view.unmount()
+  }
 })
 
 test('takes an API key, sends it once and forgets it', async () => {

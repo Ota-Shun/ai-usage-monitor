@@ -3,6 +3,7 @@
 // because the plugin has a status bar item.
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { UsageError } from './cli'
+import { forecast, roughly } from './forecast'
 import { msg, pickLang, tr, type Lang, type LanguageSetting } from './i18n'
 import {
   isKey,
@@ -12,7 +13,8 @@ import {
   type ProviderUsage,
   type Reading,
   type ServiceInfo,
-  type UsageSnapshot
+  type UsageSnapshot,
+  type UsageWindow
 } from './protocol'
 import { readUsage, type CliPaths } from './sources'
 import type { Region } from './web'
@@ -45,7 +47,7 @@ export function tone(percent: number | null): 'neutral' | 'success' | 'warning' 
   return 'success'
 }
 
-/** Joins what fits in `max`. The services furthest from their limit go first, counted as `+n`. */
+/** Joins what fits in `max`. The parts with the lowest `used` go first, counted as `+n`. */
 function fit(parts: { text: string; used: number | null }[], separator: string, max: number, end?: string): string {
   const kept = parts.map(({ text, used }) => ({ text, used: used ?? -1 }))
   for (;;) {
@@ -89,6 +91,45 @@ export function statusTooltip(snapshot: UsageSnapshot, lang: Lang): string {
   return fit(brief, '\n', MAX_TOOLTIP, end)
 }
 
+/** A limit that has been reached (null), or will be before it refills if the use goes on like this. */
+export type Alert = { p: ProviderUsage; w: UsageWindow; runsOutAt: number | null }
+
+/** The most pressing limit of each service. Numbers left from an earlier refresh say nothing about now. */
+export function alerts(snapshot: UsageSnapshot, now: number = Date.now()): Alert[] {
+  return snapshot.providers.flatMap((p) => {
+    if (p.status !== 'ok') return []
+    const found = p.windows.flatMap((w): Alert[] => {
+      if (w.resetsAt !== null && w.resetsAt <= now) return []
+      if (w.usedPercent >= 100) return [{ p, w, runsOutAt: null }]
+      const f = forecast(w, p.fetchedAt)
+      return f && 'runsOutAt' in f ? [{ p, w, runsOutAt: f.runsOutAt }] : []
+    })
+    return found.sort((a, b) => (a.runsOutAt ?? 0) - (b.runsOutAt ?? 0)).slice(0, 1)
+  })
+}
+
+/** The status bar's text and tooltip for limits that need attention; the soonest stay when space is short. */
+export function alertView(list: Alert[], lang: Lang, now: number = Date.now()): { text: string; tooltip: string } {
+  const parts = list.map(({ p, w, runsOutAt }) => {
+    const left =
+      runsOutAt === null
+        ? tr(lang, msg('alert.reached'))
+        : tr(lang, msg('alert.runsOut', { span: tr(lang, roughly(runsOutAt - now)) }))
+    const window = `${w.group ? `${w.group} / ` : ''}${tr(lang, w.label)}`
+    return {
+      text: `${PROVIDERS[p.id].short} ${left}`,
+      line: `${p.name} ${window}: ${w.usedPercent}% · ${left}`,
+      used: runsOutAt === null ? 0 : now - runsOutAt
+    }
+  })
+  const title = tr(lang, msg('alert.title'))
+  const lines = parts.map(({ line, used }) => ({ text: line, used }))
+  return {
+    text: fit(parts, ' · ', MAX_TEXT),
+    tooltip: `${title}\n${fit(lines, '\n', MAX_TOOLTIP - title.length - 1, tr(lang, msg('clickToRefresh')))}`
+  }
+}
+
 /** Whether the numbers are older than the refresh interval, by the clock: a sleeping computer counts. */
 export function isDue(updatedAt: number | null, minutes: number, now: number = Date.now()): boolean {
   const age = now - (updatedAt ?? 0)
@@ -96,10 +137,15 @@ export function isDue(updatedAt: number | null, minutes: number, now: number = D
   return age < 0 || age >= minutes * 60_000
 }
 
+/** When the status bar item shows. Orca has a usage display of its own, so by default only to warn. */
+type StatusBar = 'warning' | 'always' | 'never'
+
 type Settings = {
   minutes: number
+  statusBar: StatusBar
   language: LanguageSetting
   showFetched: boolean
+  showSource: boolean
   shown: Record<ProviderId, boolean>
   paths: CliPaths
   regions: Partial<Record<ProviderId, Region>>
@@ -124,8 +170,10 @@ function readSettings(all: Record<string, JsonValue>): Settings {
   const minutes = Number(all.refreshMinutes ?? 5)
   return {
     minutes: Number.isFinite(minutes) ? Math.min(120, Math.max(1, minutes)) : 5,
+    statusBar: all.statusBar === 'always' || all.statusBar === 'never' ? all.statusBar : 'warning',
     language: all.language === 'ja' || all.language === 'en' ? all.language : 'auto',
     showFetched: all.showFetchedAt === true,
+    showSource: all.showSource !== false,
     shown: Object.fromEntries(
       PROVIDER_IDS.map((id) => [id, (all[PROVIDERS[id].setting] ?? PROVIDERS[id].access === 'cli') === true])
     ) as Settings['shown'],
@@ -176,6 +224,7 @@ export function start(orca: OrcaWorkerApi, test?: TestOptions): void {
       })),
       language: settings.language,
       showFetched: settings.showFetched,
+      showSource: settings.showSource,
       updatedAt,
       refreshing: running.size > 0
     }
@@ -183,18 +232,29 @@ export function start(orca: OrcaWorkerApi, test?: TestOptions): void {
     return JSON.parse(JSON.stringify(current))
   }
 
-  const publish = async () => {
-    const s = snapshot()
-    const peaks = s.providers.flatMap((p) => peak(p) ?? [])
-    orca.panels.post('usage.changed', s)
-    try {
-      await orca.host.call('statusBar.update', {
-        id: STATUS_ID,
+  const statusBar = (s: UsageSnapshot) => {
+    if (settings.statusBar === 'always') {
+      const peaks = s.providers.flatMap((p) => peak(p) ?? [])
+      const failed = s.providers.some((p) => p.status === 'error')
+      return {
+        visible: true,
         text: statusText(s, lang()),
         // Without any number, a service that could not be read must not look like one with room left.
-        tone: peaks.length > 0 ? tone(Math.max(...peaks)) : s.providers.some((p) => p.status === 'error') ? 'warning' : 'neutral',
+        tone: peaks.length > 0 ? tone(Math.max(...peaks)) : failed ? ('warning' as const) : ('neutral' as const),
         tooltip: statusTooltip(s, lang())
-      })
+      }
+    }
+    const list = settings.statusBar === 'warning' ? alerts(s) : []
+    if (list.length === 0) return { visible: false }
+    const reached = list.some((a) => a.runsOutAt === null)
+    return { visible: true, tone: reached ? ('danger' as const) : ('warning' as const), ...alertView(list, lang()) }
+  }
+
+  const publish = async () => {
+    const s = snapshot()
+    orca.panels.post('usage.changed', s)
+    try {
+      await orca.host.call('statusBar.update', { id: STATUS_ID, ...statusBar(s) })
     } catch (e) {
       orca.log(`statusBar.update failed: ${(e as Error).message}`)
     }

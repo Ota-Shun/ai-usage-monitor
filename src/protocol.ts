@@ -71,6 +71,8 @@ export type UsageWindow = {
   usedPercent: number
   /** Epoch ms when the window refills, if known. */
   resetsAt: number | null
+  /** Epoch ms when the window began, if its length is known. The forecast needs it. */
+  startsAt?: number | null
   /** The reset as the CLI wrote it, when it was not machine-readable. */
   resetText?: string
   /** Optional group the window belongs to (Antigravity groups models). */
@@ -117,6 +119,8 @@ export type UsageSnapshot = {
   refreshing: boolean
   /** Whether each card says when it was read. */
   showFetched: boolean
+  /** Whether each card names its source and the plan, below the service. */
+  showSource: boolean
 }
 
 declare module 'orca' {

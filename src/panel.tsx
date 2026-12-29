@@ -27,6 +27,7 @@ import {
   update,
   type PanelContext
 } from 'orca'
+import { clock, forecast } from './forecast'
 import { msg, pickLang, tr, type MessageKey, type Msg } from './i18n'
 import {
   ACCESS_KINDS,
@@ -49,6 +50,8 @@ const lang = derived(() => pickLang(read(snapshot)?.language, env.locale))
 
 const t = (key: MessageKey, values?: Record<string, string | number>) => tr(read(lang), msg(key, values))
 const say = (m: Msg) => tr(read(lang), m)
+/** Orca's locale, for the way it writes times, unless the setting asks for the other language. */
+const timeLocale = () => (pickLang('auto', env.locale) === read(lang) ? env.locale : read(lang))
 
 function badgeTone(percent: number): 'success' | 'warning' | 'danger' {
   if (percent >= 90) return 'danger'
@@ -91,9 +94,13 @@ export function setup(ctx: PanelContext): void {
   void show(plugin.request('usage.get', { locale: env.locale }, { timeoutMs: 120_000 }))
 }
 
-function WindowRow({ w }: { w: UsageWindow }) {
+/** `readAt` is null for numbers left from an earlier refresh: they say nothing about what comes. */
+function WindowRow({ w, readAt }: { w: UsageWindow; readAt: number | null }) {
   const used = Math.round(w.usedPercent * 10) / 10
   const label = say(w.label)
+  const next = readAt === null ? null : forecast(w, readAt)
+  // That a limit will last is worth a word only once it looks as if it might not.
+  const lasts = next && 'atReset' in next && badgeTone(used) === 'danger' ? next.atReset : null
   return (
     <Stack gap="xs">
       <Row justify="between">
@@ -104,21 +111,31 @@ function WindowRow({ w }: { w: UsageWindow }) {
       {w.resetsAt !== null ? (
         <Text muted size="xs">
           {t('resetsIn')} <RelativeTime at={w.resetsAt} format="duration" />
+          {lasts !== null ? ` · ${t('atReset', { n: lasts })}` : null}
         </Text>
       ) : w.resetText ? (
         <Text muted size="xs">{t('resetsAt', { when: w.resetText })}</Text>
+      ) : null}
+      {next && 'runsOutAt' in next ? (
+        <Text tone="warning" size="xs">
+          {t('runsOutAt', { when: clock(next.runsOutAt, Date.now(), timeLocale()) })}
+        </Text>
       ) : null}
     </Stack>
   )
 }
 
-function ProviderCard({ p, showFetched }: { p: ProviderUsage; showFetched: boolean }) {
+function ProviderCard({ p, showFetched, showSource }: { p: ProviderUsage; showFetched: boolean; showSource: boolean }) {
   // Everything is read together, so only numbers left from an earlier refresh need their own time.
   const old = p.status === 'error' && p.windows.length + p.notes.length > 0
   const groups = [...new Set(p.windows.map((w) => w.group ?? ''))]
+  const about = [p.source, p.plan ? say(p.plan) : ''].filter(Boolean).join(' · ')
   return (
-    <Card title={p.name} description={[p.source, p.plan ? say(p.plan) : ''].filter(Boolean).join(' · ')}>
+    // Orca leaves a wide gap below a card's title. Without the line under the name it looks like a
+    // hole, so the name then goes into the body.
+    <Card {...(showSource ? { title: p.name, description: about } : {})}>
       <Stack gap="sm">
+        {showSource ? null : <Heading level={2}>{p.name}</Heading>}
         {p.status === 'error' ? (
           <Callout tone="danger" title={t('fetchFailed')}>
             {p.error ? <Text size="xs">{say(p.error)}</Text> : null}
@@ -134,7 +151,7 @@ function ProviderCard({ p, showFetched }: { p: ProviderUsage; showFetched: boole
             {p.windows
               .filter((w) => (w.group ?? '') === g)
               .map((w) => (
-                <WindowRow key={w.id} w={w} />
+                <WindowRow key={w.id} w={w} readAt={p.status === 'ok' ? p.fetchedAt : null} />
               ))}
           </Stack>
         ))}
@@ -265,7 +282,7 @@ export default function Panel() {
       ) : s.providers.length === 0 ? (
         <EmptyState icon="gauge" title={t('emptyTitle')} description={t('emptyText')} />
       ) : (
-        s.providers.map((p) => <ProviderCard key={p.id} p={p} showFetched={s.showFetched} />)
+        s.providers.map((p) => <ProviderCard key={p.id} p={p} showFetched={s.showFetched} showSource={s.showSource} />)
       )}
       {s ? <Services s={s} /> : null}
       {s?.updatedAt ? (

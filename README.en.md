@@ -2,7 +2,8 @@
 
 [日本語](README.md) | English
 
-Shows the usage limits of 15 AI services in Orca's sidebar and status bar.
+Shows the usage limits of 15 AI services in Orca's sidebar.
+It also warns you in the status bar when, at the current pace, a limit will run out before it resets.
 Works on Windows, macOS and Linux.
 
 ## Supported services
@@ -48,13 +49,28 @@ This requires your saved login or an API key, so they are off by default.
 
 ## What you see
 
-- **"AI Usage" panel**: one card per service, with a bar for each limit (5-hour, weekly and so on), the time until it resets, and your plan. Yellow from 70%, red from 90%.
-- **Status bar**: `Claude 36% · GPT 11% · Gemini 11%`, the limit closest to running out for each service. When there is no room for all, the highest ones stay and the rest are counted, as in `+3`. Click it to refresh.
+- **"AI Usage" panel**: one card per service, with a bar for each limit (5-hour, weekly and so on), the time until it resets, and your plan. Yellow from 70%, red from 90%. If a limit will run out at the current pace, the panel also shows when.
+- **Status bar**: appears only when a limit has been reached or is about to run out before it resets, as in `Claude limit in ~45 min`. Click it to refresh.
+  - Set it to "Always" to see `Claude 36% · GPT 11% · Gemini 11%`, the limit closest to running out for each service. You can also turn it off with "Never".
+  - When there is no room for all, the most urgent or highest ones stay and the rest are counted, as in `+3`.
 - **Command palette**: "AI Usage: refresh now"
 - When a service cannot be read, its card shows why in red and keeps the last values with the time they were read.
 
 All services are read together, so the time of the last update is shown once, at the bottom of the panel.
 A setting adds the time to each card.
+
+### Forecast
+
+The forecast assumes that your average pace since the window began will continue. It appears only where it matters:
+
+- If the limit runs out before it resets: "At this pace, you will reach the limit around 10:40 PM"
+- If usage is at 90% or more (red) but the limit will last: "Resets in 17m · about 95% used", the usage expected at the reset
+
+Other limits show no forecast.
+
+This is an estimate. It will be off when you suddenly start or stop using a service.
+To avoid false alarms in a window that has just begun, the plugin counts at least 10% of the window as elapsed, and at least one day for windows longer than a day.
+There is no forecast when the length of the window or its reset time is unknown (such as Gemini CLI and Amp Free), or when a card shows old values because the service could not be read.
 
 ### Display language
 
@@ -151,6 +167,8 @@ It is in `%LOCALAPPDATA%` on Windows, `~/Library/Caches` on macOS and `~/.cache`
 
 - Display language (same as Orca, Japanese or English)
 - Refresh interval in minutes (default 5). Usage is also refreshed when Orca starts
+- Status bar item: only as a warning, always, or never (up to 0.3.0 it was always shown)
+- Show the source and plan on each card, as in "Codex · Plus" (on by default)
 - Show when each service was read (off by default)
 - Show or hide each service (the same switches as in the panel)
 - The site for Z.ai and MiniMax (global or China)

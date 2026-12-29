@@ -12,10 +12,25 @@
 import { findCli, nameOf, run, start, startError, stop, UsageError, type Cli, type RunResult } from './cli'
 import { msg, type Msg } from './i18n'
 import type { ProviderId, Reading, UsageWindow } from './protocol'
-import { capital, durationLabel, noLimits, numberOf, objectOf, percent, quoted, signedOut, timeOf, unreadable } from './reading'
+import {
+  capital,
+  durationLabel,
+  noLimits,
+  numberOf,
+  objectOf,
+  percent,
+  period,
+  quoted,
+  signedOut,
+  timeOf,
+  unreadable
+} from './reading'
 import { readFromWeb, type Region } from './web'
 
 const TIMEOUT_MS = 60_000
+/** Lengths of windows, in minutes. */
+const FIVE_HOURS = 300
+const WEEK = 10_080
 
 /** What CLIs say when nobody is signed in. */
 const SIGNED_OUT = /not (?:logged|signed) in|log ?in to|sign in|auth login|authentication required|unauthori[sz]ed|invalid or missing api key|HTTP 401/i
@@ -109,7 +124,10 @@ export function parseClaudeUsage(json: unknown, now: number = Date.now()): Readi
         id: m[1].toLowerCase().replace(/[^a-z0-9]+/g, '-'),
         label: claudeLabel(m[1].trim()),
         usedPercent: percent(Number(m[2])),
-        resetsAt: resetText ? parseClaudeReset(resetText, now) : null,
+        ...period(
+          resetText ? parseClaudeReset(resetText, now) : null,
+          /^current session/i.test(m[1]) ? FIVE_HOURS : /^current week/i.test(m[1]) ? WEEK : null
+        ),
         ...(resetText ? { resetText } : {})
       })
       continue
@@ -161,7 +179,7 @@ export function parseCodexRateLimits(result: unknown): Reading {
         id: `${limit.limitId ?? 'codex'}-${slot}`,
         label: durationLabel(w.windowDurationMins, slot),
         usedPercent: percent(w.usedPercent),
-        resetsAt: typeof w.resetsAt === 'number' ? w.resetsAt * 1000 : null,
+        ...period(typeof w.resetsAt === 'number' ? w.resetsAt * 1000 : null, w.windowDurationMins),
         ...(group ? { group } : {})
       })
     }
@@ -197,7 +215,7 @@ export function parseAgyUsage(json: unknown): Reading {
               ? msg('window.hours', { n: 5 })
               : (b.name ?? b.window ?? msg('window.plan')),
         usedPercent: percent((1 - b.remaining_fraction) * 100),
-        resetsAt: timeOf(b.reset_time),
+        ...period(timeOf(b.reset_time), b.window === 'weekly' ? WEEK : b.window === '5h' ? FIVE_HOURS : null),
         group: g.name
       })
     }
@@ -213,7 +231,7 @@ function copilotReading(quotas: Record<string, CopilotQuota>, plan?: string): Re
   for (const id of ['premium_interactions', 'chat', 'completions'] as const) {
     const q = quotas[id]
     if (!q || typeof q.left !== 'number' || q.unlimited || q.hasQuota === false) continue
-    windows.push({ id, label: msg(labels[id]), usedPercent: percent(100 - q.left), resetsAt: q.resetsAt })
+    windows.push({ id, label: msg(labels[id]), usedPercent: percent(100 - q.left), ...period(q.resetsAt, 'month') })
   }
   if (windows.length === 0) throw noLimits()
   return { plan, windows, notes: [] }
@@ -275,11 +293,15 @@ export function parseGrokUsage(json: unknown): Reading {
   if (r?.status !== 'ok' || typeof r.usedPercent !== 'number' || r.partialFailure) {
     throw unreadable('grok', JSON.stringify(json) ?? '')
   }
-  const label: Msg =
-    r.period === 'weekly' ? msg('window.weekly') : r.period === 'monthly' ? msg('window.monthly') : msg('window.plan')
+  const [label, length] =
+    r.period === 'weekly'
+      ? ([msg('window.weekly'), WEEK] as const)
+      : r.period === 'monthly'
+        ? ([msg('window.monthly'), 'month'] as const)
+        : ([msg('window.plan'), null] as const)
   return {
     plan: r.plan ?? undefined,
-    windows: [{ id: 'plan', label, usedPercent: percent(r.usedPercent), resetsAt: timeOf(r.resetsAt) }],
+    windows: [{ id: 'plan', label, usedPercent: percent(r.usedPercent), ...period(timeOf(r.resetsAt), length) }],
     notes: []
   }
 }
@@ -304,7 +326,7 @@ export function parseAmpUsage(text: string, now: number = Date.now()): Reading {
     const tier = /^\s*Amp (.+?) Tier:/i.exec(line)
     if (tier) {
       plan = tier[1]
-      const until = /\bperiod \S+ to (\d{4}-\d{2}-\d{2})\b/i.exec(line)?.[1]
+      const [, from, until] = /\bperiod (\S+) to (\d{4}-\d{2}-\d{2})\b/i.exec(line) ?? []
       const days = /\bin (\d+) days?\b/i.exec(line)?.[1]
       const resetsAt = timeOf(until) ?? (days ? now + Number(days) * 86_400_000 : null)
       for (const [id, label, m] of [
@@ -312,7 +334,9 @@ export function parseAmpUsage(text: string, now: number = Date.now()): Reading {
         ['orb', 'window.ampOrb', /orb usage ([\d.,]+)h of ([\d.,]+)h/i.exec(line)]
       ] as const) {
         const left = m ? (amount(m[1]) / amount(m[2])) * 100 : NaN
-        if (Number.isFinite(left)) windows.push({ id, label: msg(label), usedPercent: percent(100 - left), resetsAt })
+        if (Number.isFinite(left)) {
+          windows.push({ id, label: msg(label), usedPercent: percent(100 - left), startsAt: timeOf(from), resetsAt })
+        }
       }
       continue
     }
@@ -333,13 +357,13 @@ export function parseMuseUsage(json: unknown): Reading {
   if (r.schemaVersion !== 1 || !('allowance' in r)) throw unreadable('muse', JSON.stringify(json) ?? '')
   const allowance = objectOf(r.allowance)
   const windows: UsageWindow[] = []
-  for (const [id, key, label] of [
-    ['5h', 'window', msg('window.hours', { n: 5 })],
-    ['weekly', 'weekly', msg('window.weekly')]
+  for (const [id, key, label, length] of [
+    ['5h', 'window', msg('window.hours', { n: 5 }), FIVE_HOURS],
+    ['weekly', 'weekly', msg('window.weekly'), WEEK]
   ] as const) {
     const w = objectOf(allowance[key])
     if (typeof w.usedPercent === 'number') {
-      windows.push({ id, label, usedPercent: percent(w.usedPercent), resetsAt: numberOf(w.resetsAtMs) })
+      windows.push({ id, label, usedPercent: percent(w.usedPercent), ...period(numberOf(w.resetsAtMs), length) })
     }
   }
   if (windows.length === 0) throw noLimits()
@@ -463,7 +487,7 @@ function rpc(
 }
 
 export async function fetchCodex(bin: string): Promise<Reading> {
-  const clientInfo = { name: 'orca-ai-usage-monitor', version: '0.3.0' }
+  const clientInfo = { name: 'orca-ai-usage-monitor', version: '0.4.0' }
   return parseCodexRateLimits(
     await rpc('codex', bin, ['app-server'], 'lines', [
       { method: 'initialize', params: { clientInfo } },

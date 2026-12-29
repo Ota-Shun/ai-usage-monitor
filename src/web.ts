@@ -29,10 +29,12 @@ import {
   numberOf,
   objectOf,
   percent,
+  period,
   signedOut,
   timeOf,
   unreadable,
-  type Json
+  type Json,
+  type Length
 } from './reading'
 
 const TIMEOUT_MS = 15_000
@@ -49,13 +51,23 @@ const keyRefused = () => new UsageError('error', msg('error.keyRefused'))
 const codeError = (host: string, code: unknown) =>
   new UsageError('error', msg('error.http', { host, status: numberOf(code) ?? '-' }))
 
-const window = (id: string, label: Msg, used: number, resetsAt: number | null, group?: string): UsageWindow => ({
+const window = (
+  id: string,
+  label: Msg,
+  used: number,
+  resetsAt: number | null,
+  length: Length,
+  group?: string
+): UsageWindow => ({
   id,
   label,
   usedPercent: percent(used),
-  resetsAt,
+  ...period(resetsAt, length),
   ...(group ? { group } : {})
 })
+/** Lengths of windows, in minutes. */
+const FIVE_HOURS = 300
+const WEEK = 10_080
 
 // ---------------------------------------------------------------- parsers (pure, unit-tested)
 
@@ -63,28 +75,31 @@ const window = (id: string, label: Msg, used: number, resetsAt: number | null, g
 export function parseKimiUsage(json: unknown): Reading {
   const r = objectOf(json)
   const windows: UsageWindow[] = []
-  const add = (id: string, label: Msg, d: Json) => {
+  const add = (id: string, label: Msg, length: Length, d: Json) => {
     const limit = numberOf(d.limit)
     const left = numberOf(d.remaining)
     const used = numberOf(d.used) ?? (limit !== null && left !== null ? limit - left : null)
     if (limit === null || limit <= 0 || used === null) return
-    windows.push(window(id, label, (used / limit) * 100, timeOf(d.resetTime ?? d.resetAt)))
+    windows.push(window(id, label, (used / limit) * 100, timeOf(d.resetTime ?? d.resetAt), length))
   }
   for (const [i, limit] of listOf(r.limits).entries()) {
     const { duration, timeUnit } = objectOf(limit.window)
     const unit = String(timeUnit ?? '').toUpperCase()
     const n = numberOf(duration)
     const scale = unit.includes('DAY') ? 1440 : unit.includes('HOUR') ? 60 : unit.includes('SECOND') ? 1 / 60 : 1
-    add(`limit-${i}`, durationLabel(n === null ? 300 : Math.round(n * scale)), objectOf(limit.detail))
+    const mins = n === null ? FIVE_HOURS : Math.round(n * scale)
+    add(`limit-${i}`, durationLabel(mins), mins, objectOf(limit.detail))
   }
   const ratios = objectOf(r.usages)
   // Kimi still sends the weekly `usage` for plans that no longer have a weekly limit; `usages` then
   // names the limits that count, without `limit_7d`.
   const noWeek = !ratios.limit_7d && (ratios.limit_5h !== undefined || ratios.limit_month_total !== undefined)
-  if (!noWeek) add('weekly', msg('window.weekly'), objectOf(r.usage))
+  if (!noWeek) add('weekly', msg('window.weekly'), WEEK, objectOf(r.usage))
   const month = objectOf(ratios.limit_month_total)
   const ratio = numberOf(month.used_ratio)
-  if (ratio !== null) windows.push(window('monthly', msg('window.monthly'), ratio * 100, timeOf(month.reset_time)))
+  if (ratio !== null) {
+    windows.push(window('monthly', msg('window.monthly'), ratio * 100, timeOf(month.reset_time), 'month'))
+  }
   if (windows.length === 0) throw noLimits()
   return { windows, notes: [] }
 }
@@ -97,7 +112,8 @@ export function parseGeminiQuota(json: unknown): Reading {
   const windows: UsageWindow[] = []
   for (const b of listOf(Array.isArray(json) ? json : objectOf(json).buckets)) {
     if (typeof b.remainingFraction !== 'number' || typeof b.modelId !== 'string' || !b.modelId) continue
-    const w = window(b.modelId, b.modelId, (1 - b.remainingFraction) * 100, timeOf(b.resetTime))
+    // The answer does not say how long the window is.
+    const w = window(b.modelId, b.modelId, (1 - b.remainingFraction) * 100, timeOf(b.resetTime), null)
     // Versions of one model share a bucket and differ only in name: the shortest one stands for all.
     const twin = windows.findIndex(
       (o) => geminiModel(o.id) === geminiModel(w.id) && o.usedPercent === w.usedPercent && o.resetsAt === w.resetsAt
@@ -113,13 +129,13 @@ export function parseGeminiQuota(json: unknown): Reading {
 export function parseOpencodeUsage(json: unknown): Reading {
   const usage = objectOf(objectOf(json).usage)
   const windows: UsageWindow[] = []
-  for (const [id, label] of [
-    ['rolling', msg('window.hours', { n: 5 })],
-    ['weekly', msg('window.weekly')],
-    ['monthly', msg('window.monthly')]
+  for (const [id, label, length] of [
+    ['rolling', msg('window.hours', { n: 5 }), FIVE_HOURS],
+    ['weekly', msg('window.weekly'), WEEK],
+    ['monthly', msg('window.monthly'), 'month']
   ] as const) {
     const w = objectOf(usage[id])
-    if (typeof w.percent === 'number') windows.push(window(id, label, w.percent, timeOf(w.resetsAt)))
+    if (typeof w.percent === 'number') windows.push(window(id, label, w.percent, timeOf(w.resetsAt), length))
   }
   if (windows.length === 0) throw noLimits()
   return { windows, notes: [] }
@@ -129,7 +145,7 @@ export function parseOpencodeUsage(json: unknown): Reading {
 export function parseMistralBudget(json: unknown): Reading {
   const b = objectOf(objectOf(json).vibe_budget)
   if (typeof b.usage_percentage !== 'number' || !(Number(b.initial_budget) > 0)) throw noLimits()
-  return { windows: [window('monthly', msg('window.monthly'), b.usage_percentage, timeOf(b.reset_at))], notes: [] }
+  return { windows: [window('monthly', msg('window.monthly'), b.usage_percentage, timeOf(b.reset_at), 'month')], notes: [] }
 }
 
 /** Reads Z.ai's `/api/monitor/usage/quota/limit`. */
@@ -150,7 +166,13 @@ export function parseZaiQuota(json: unknown): Reading {
     const mins = (numberOf(l.number) ?? 0) * (minutesPer[Number(l.unit)] ?? 0)
     const resetsAt = numberOf(l.nextResetTime)
     windows.push(
-      window(`${l.type}-${i}`, tools ? msg('window.tools') : durationLabel(mins), share, resetsAt && resetsAt > 0 ? resetsAt : null)
+      window(
+        `${l.type}-${i}`,
+        tools ? msg('window.tools') : durationLabel(mins),
+        share,
+        resetsAt && resetsAt > 0 ? resetsAt : null,
+        tools ? 'month' : mins
+      )
     )
   }
   if (windows.length === 0) throw noLimits()
@@ -183,12 +205,12 @@ export function parseMinimaxRemains(json: unknown, now: number = Date.now()): Re
     const group = items.length > 1 ? model : undefined
     const session = used(item, 'interval')
     if (session !== null) {
-      windows.push(window(`${model}-5h`, msg('window.hours', { n: 5 }), session, moment(item.end_time), group))
+      windows.push(window(`${model}-5h`, msg('window.hours', { n: 5 }), session, moment(item.end_time), FIVE_HOURS, group))
     }
     const week = used(item, 'weekly')
     const left = numberOf(item.weekly_remains_time)
     const end = moment(item.weekly_end_time) ?? (left !== null && left >= 0 ? now + left : null)
-    if (week !== null) windows.push(window(`${model}-weekly`, msg('window.weekly'), week, end, group))
+    if (week !== null) windows.push(window(`${model}-weekly`, msg('window.weekly'), week, end, WEEK, group))
   }
   if (windows.length === 0) throw noLimits()
   return { windows, notes: [] }
@@ -222,7 +244,7 @@ function cursorPool(pool: Json, resetsAt: number | null): UsageWindow[] {
     ['auto', 'window.cursorAuto', numberOf(pool.autoPercentUsed)],
     ['api', 'window.cursorApi', numberOf(pool.apiPercentUsed)]
   ].flatMap(([id, label, used]) =>
-    typeof used === 'number' ? [window(String(id), msg(label as 'window.plan'), used, resetsAt)] : []
+    typeof used === 'number' ? [window(String(id), msg(label as 'window.plan'), used, resetsAt, 'month')] : []
   )
 }
 
@@ -237,7 +259,7 @@ export function parseCursorSummary(json: unknown): Reading & { unlimited: boolea
   const windows = cursorPool(useOverall ? overall : plan, resetsAt)
   const [spent, limit] = [numberOf(extra.used), numberOf(extra.limit)]
   if (extra.enabled === true && spent !== null && limit) {
-    windows.push(window('onDemand', msg('window.cursorOnDemand'), (spent / limit) * 100, resetsAt))
+    windows.push(window('onDemand', msg('window.cursorOnDemand'), (spent / limit) * 100, resetsAt, 'month'))
   }
   const name = typeof r.membershipType === 'string' ? r.membershipType.replace(/_/g, ' ').trim() : ''
   return { plan: name ? capital(name) : undefined, windows, notes: [], unlimited: r.isUnlimited === true }
@@ -269,7 +291,7 @@ export function parseCursorRequests(json: unknown): UsageWindow[] {
     d.setUTCDate(Math.min(day, new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate()))
     resetsAt = d.getTime()
   }
-  return [window('requests', msg('window.premium'), (main.used / main.limit) * 100, resetsAt)]
+  return [window('requests', msg('window.premium'), (main.used / main.limit) * 100, resetsAt, 'month')]
 }
 
 /** What a Cursor sign-in token says about itself; null when it is not one. */

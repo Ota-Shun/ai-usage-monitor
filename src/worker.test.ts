@@ -3,7 +3,7 @@ import { assert, mockHost, mountWorker, test, type MockHost } from 'orca/testing
 import { UsageError } from './cli'
 import { msg, tr } from './i18n'
 import { PROVIDER_IDS, PROVIDERS, type ProviderId, type Reading, type UsageSnapshot } from './protocol'
-import { deactivate, isDue, start, statusText, statusTooltip, type Fetchers } from './worker'
+import { alerts, alertView, deactivate, isDue, start, statusText, statusTooltip, type Fetchers } from './worker'
 
 const ok = (used: number) => async (): Promise<Reading> => ({
   windows: [{ id: 'w', label: msg('window.hours', { n: 5 }), usedPercent: used, resetsAt: null }],
@@ -179,7 +179,7 @@ test("speaks Orca's language unless the setting says otherwise, and reads 0.1 sn
       { id: 'claude', name: 'Claude', source: 'Claude Code', plan: 'サブスクリプション', status: 'ok', fetchedAt: Date.now(), notes: [], windows: [] }
     ]
   }
-  const host = mockHost({ storage: { snapshot: old } })
+  const host = mockHost({ storage: { snapshot: old }, settings: { statusBar: 'always' } })
   const worker = await mountWith(only({}), host)
   const tooltip = () => (host.callsOf('statusBar.update').at(-1) as { tooltip: string }).tooltip
   try {
@@ -209,7 +209,7 @@ test('the status bar text and tooltip stay within what Orca accepts', async () =
     notes: []
   })
   const everything = Object.fromEntries(PROVIDER_IDS.map((id) => [PROVIDERS[id].setting, true]))
-  const host = mockHost({ settings: everything })
+  const host = mockHost({ settings: { ...everything, statusBar: 'always' } })
   const worker = await mountWith(Object.fromEntries(PROVIDER_IDS.map((id) => [id, many])) as Fetchers, host)
   try {
     const s = await worker.request('usage.refresh')
@@ -227,6 +227,71 @@ test('the status bar text and tooltip stay within what Orca accepts', async () =
     assert.equal(statusText(s, 'en'), 'OpenCode 20% Mistral 21% Z.ai 22% MiniMax 23% DeepSeek 24% +10')
     assert.deepEqual(worker.refusals, [])
     assert.deepEqual(worker.logs.filter((l) => l.includes('failed')), [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+/** A 5-hour window that is `hours` old. */
+const session = (usedPercent: number, hours: number) => async (): Promise<Reading> => {
+  const startsAt = Date.now() - hours * 3600_000
+  const label = msg('window.session')
+  return { windows: [{ id: 's', label, usedPercent, startsAt, resetsAt: startsAt + 5 * 3600_000 }], notes: [] }
+}
+
+test('the status bar item stays away until a limit is about to run out', async () => {
+  let claude = session(20, 2.5)
+  const host = mockHost({ settings: { language: 'en' } })
+  const worker = await mountWith(only({ claude: () => claude(), codex: session(90, 4.9) }), host)
+  const last = () => host.callsOf('statusBar.update').at(-1) as { visible: boolean; text: string; tone: string; tooltip: string }
+  try {
+    await worker.request('usage.refresh')
+    assert.equal(last().visible, false)
+    // Half of it in one hour: the rest lasts another hour.
+    claude = session(50, 1)
+    await worker.request('usage.refresh')
+    assert.equal(last().visible, true)
+    assert.equal(last().text, 'Claude limit in ~1 h')
+    assert.equal(last().tone, 'warning')
+    assert.match(last().tooltip, /^At the current pace\nClaude Session \(5-hour\): 50% · limit in ~1 h\nClick to refresh$/)
+    claude = session(100, 3)
+    await worker.request('usage.refresh')
+    assert.equal(last().text, 'Claude limit reached')
+    assert.equal(last().tone, 'danger')
+    // Numbers that could not be read again raise no alarm.
+    claude = failing('error') as typeof claude
+    await worker.request('usage.refresh')
+    assert.equal(last().visible, false)
+
+    claude = session(50, 1)
+    await worker.request('usage.refresh')
+    await changeSetting('statusBar', 'never')
+    await settle()
+    assert.equal(last().visible, false)
+    await changeSetting('statusBar', 'always')
+    await settle()
+    assert.equal(last().visible, true)
+    assert.equal(last().text, 'Claude 50% · GPT 90%')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('warnings fit into the status bar, the soonest first to stay', async () => {
+  const everything = Object.fromEntries(PROVIDER_IDS.map((id) => [PROVIDERS[id].setting, true]))
+  const fetchers = Object.fromEntries(PROVIDER_IDS.map((id, i) => [id, session(50 + i, 1)])) as Fetchers
+  const worker = await mountWith({ ...fetchers, claude: session(100, 1) }, mockHost({ settings: everything }))
+  try {
+    const list = alerts(await worker.request('usage.refresh'))
+    assert.equal(list.length, PROVIDER_IDS.length)
+    for (const lang of ['ja', 'en'] as const) {
+      const { text, tooltip } = alertView(list, lang)
+      assert.ok(text.length <= 64 && tooltip.length <= 256, `${text.length} ${tooltip.length}`)
+      assert.match(text, /^Claude .*DeepSeek .*\+1\d$/)
+      assert.equal(tooltip.split('\n').at(-1), tr(lang, msg('clickToRefresh')))
+    }
+    assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
   }
@@ -290,14 +355,15 @@ test('the worker refreshes by itself when the numbers get old', async () => {
   }
 })
 
-test('tells the panel whether to show when each service was read', async () => {
+test('tells the panel what each card should show', async () => {
   for (const [settings, expected] of [
-    [{}, false],
-    [{ showFetchedAt: true }, true]
+    [{}, [false, true]],
+    [{ showFetchedAt: true, showSource: false }, [true, false]]
   ] as const) {
     const worker = await mountWith(only({ claude: ok(1) }), mockHost({ settings }))
     try {
-      assert.equal((await worker.request('usage.refresh')).showFetched, expected)
+      const s = await worker.request('usage.refresh')
+      assert.deepEqual([s.showFetched, s.showSource], expected)
     } finally {
       await worker.deactivate()
     }
@@ -433,7 +499,7 @@ test('a slow service does not hold up a change of its path or of another service
 })
 
 test('a failure keeps the last balance, and never looks like room to spare', async () => {
-  const host = mockHost({ settings: { enableDeepseek: true } })
+  const host = mockHost({ settings: { enableDeepseek: true, statusBar: 'always' } })
   const tone = () => (host.callsOf('statusBar.update').at(-1) as { tone: string }).tone
   const balance = msg('note.balance', { left: '4.50', currency: 'USD' })
   let answer: () => Promise<Reading> = failing('error')

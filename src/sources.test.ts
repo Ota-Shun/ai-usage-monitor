@@ -43,7 +43,9 @@ test('parses Claude Code /usage text', () => {
     ]
   )
   assert.equal(p.windows[0].resetsAt, Date.UTC(2026, 11, 11, 9, 49))
+  assert.equal(p.windows[0].startsAt, Date.UTC(2026, 11, 11, 4, 49))
   assert.equal(p.windows[1].resetsAt, Date.UTC(2026, 11, 14, 19, 59))
+  assert.equal(p.windows[1].startsAt, Date.UTC(2026, 11, 7, 19, 59))
 })
 
 test('parses the /usage text of newer Claude Code, with the time left in each window', () => {
