@@ -33,8 +33,7 @@ Windows・macOS・Linux に対応しています。
 
 | 表示名 | 使うもの | 送り先 |
 | --- | --- | --- |
-| Cursor | Cursor アプリのログイン情報（`state.vscdb`）
-使えなければ Cursor CLI の `auth.json` | `cursor.com` |
+| Cursor | Cursor アプリのログイン情報（`state.vscdb`）使えなければ Cursor CLI の `auth.json` | `cursor.com` |
 | Kimi | Kimi CLI のログイン情報（`~/.kimi-code/credentials/kimi-code.json`） | `api.kimi.com` |
 | Gemini CLI | Gemini CLI のログイン情報（`~/.gemini/oauth_creds.json`） | `cloudcode-pa.googleapis.com` |
 | OpenCode Go | API キー | `opencode.ai` |
